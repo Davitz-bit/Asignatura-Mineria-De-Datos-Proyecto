@@ -1,0 +1,1150 @@
+---
+title: "Sections 13, 14 and 15 - Linear Model, Logistic Regression and Association Rules"
+subtitle: "MD G12 - Q2/2026"
+author:
+  - "David Barranquero"
+  - "Ferran Blanchart"
+  - "Anna Campderros"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{float}
+---
+
+```{r setup-ar, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 4,
+  fig.pos = "H"
+)
+```
+
+```{r packages-ar, include=FALSE}
+# Package management kept light to avoid compilation errors during Knit.
+# In particular, we do NOT load `car`, `caret`, `Epi`, `ResourceSelection` or `ggfortify`,
+# because some of them trigger heavy compiled dependencies such as nloptr/lme4/cmake.
+required_pkgs <- c(
+  "arules", "knitr", "kableExtra", "dplyr", "ggplot2",
+  "broom", "pROC", "lmtest"
+)
+
+load_or_install <- function(pkg) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+  }
+  suppressPackageStartupMessages(
+    library(pkg, character.only = TRUE)
+  )
+}
+
+for (p in required_pkgs) {
+  load_or_install(p)
+}
+
+# arulesViz is useful for rule visualisation, but the report still knits without it.
+has_arulesViz <- requireNamespace("arulesViz", quietly = TRUE)
+if (!has_arulesViz) {
+  has_arulesViz <- tryCatch({
+    install.packages("arulesViz", repos = "https://cloud.r-project.org")
+    requireNamespace("arulesViz", quietly = TRUE)
+  }, error = function(e) FALSE)
+}
+if (has_arulesViz) {
+  suppressPackageStartupMessages(library(arulesViz))
+}
+
+# Replacement for car::vif(). It computes coefficient-level VIFs from the design matrix.
+# Robust version: it does not fail when the selected model has no usable predictors,
+# constant/aliased columns, or when model.matrix() returns unnamed VIF values.
+compute_vif <- function(model) {
+  X <- tryCatch(model.matrix(model), error = function(e) NULL)
+
+  if (is.null(X)) {
+    return(data.frame(
+      Predictor = "VIF could not be computed: model matrix unavailable",
+      VIF = NA_real_
+    ))
+  }
+
+  # Remove intercept if present.
+  X <- X[, colnames(X) != "(Intercept)", drop = FALSE]
+
+  if (ncol(X) == 0) {
+    return(data.frame(
+      Predictor = "No predictors retained in the selected model",
+      VIF = NA_real_
+    ))
+  }
+
+  # Remove columns with zero variance, because VIF is not defined for constants.
+  non_constant <- apply(X, 2, function(z) stats::sd(z, na.rm = TRUE) > 0)
+  removed_constant <- colnames(X)[!non_constant]
+  X <- X[, non_constant, drop = FALSE]
+
+  if (ncol(X) == 0) {
+    return(data.frame(
+      Predictor = "All retained predictors are constant after preprocessing",
+      VIF = NA_real_
+    ))
+  }
+
+  if (ncol(X) == 1) {
+    out <- data.frame(
+      Predictor = colnames(X),
+      VIF = NA_real_,
+      Note = "VIF is not defined with only one predictor",
+      row.names = NULL
+    )
+    if (length(removed_constant) > 0) {
+      out <- rbind(
+        out,
+        data.frame(
+          Predictor = removed_constant,
+          VIF = NA_real_,
+          Note = "Removed because it is constant",
+          row.names = NULL
+        )
+      )
+    }
+    return(out)
+  }
+
+  vals <- vapply(seq_len(ncol(X)), function(j) {
+    other_cols <- X[, -j, drop = FALSE]
+    r2 <- tryCatch(
+      summary(stats::lm(X[, j] ~ other_cols))$r.squared,
+      error = function(e) NA_real_
+    )
+    if (is.na(r2)) NA_real_ else if (r2 >= 1) Inf else 1 / (1 - r2)
+  }, numeric(1))
+
+  out <- data.frame(
+    Predictor = colnames(X),
+    VIF = round(as.numeric(vals), 3),
+    Note = "",
+    row.names = NULL
+  )
+
+  if (length(removed_constant) > 0) {
+    out <- rbind(
+      out,
+      data.frame(
+        Predictor = removed_constant,
+        VIF = NA_real_,
+        Note = "Removed because it is constant",
+        row.names = NULL
+      )
+    )
+  }
+
+  out
+}
+
+# Replacement for ResourceSelection::hoslem.test().
+hosmer_lemeshow_test <- function(y, p, g = 10) {
+  y <- as.numeric(y)
+  cuts <- unique(quantile(p, probs = seq(0, 1, length.out = g + 1), na.rm = TRUE))
+
+  if (length(cuts) < 3) {
+    return(data.frame(
+      Statistic = NA_real_, df = NA_integer_, p_value = NA_real_,
+      Note = "Not enough distinct predicted probabilities"
+    ))
+  }
+
+  groups <- cut(p, breaks = cuts, include.lowest = TRUE)
+  obs <- tapply(y, groups, sum)
+  exp <- tapply(p, groups, sum)
+  n <- tapply(y, groups, length)
+  eps <- 1e-9
+  stat <- sum((obs - exp)^2 / (exp + eps) + ((n - obs) - (n - exp))^2 / (n - exp + eps))
+  df <- length(obs) - 2
+  pval <- pchisq(stat, df = df, lower.tail = FALSE)
+
+  data.frame(
+    Statistic = round(stat, 3),
+    df = df,
+    p_value = signif(pval, 4),
+    Note = "H0: observed and fitted proportions are similar"
+  )
+}
+
+# Replacement for caret::confusionMatrix().
+classification_metrics <- function(pred, real, positive = "Si") {
+  pred <- factor(pred, levels = c("No", "Si"))
+  real <- factor(real, levels = c("No", "Si"))
+  cm <- table(Predicted = pred, Real = real)
+
+  TP <- cm[positive, positive]
+  TN <- cm[setdiff(levels(real), positive), setdiff(levels(real), positive)]
+  FP <- cm[positive, setdiff(levels(real), positive)]
+  FN <- cm[setdiff(levels(real), positive), positive]
+
+  accuracy <- (TP + TN) / sum(cm)
+  sensitivity <- TP / (TP + FN)
+  specificity <- TN / (TN + FP)
+  precision <- TP / (TP + FP)
+  f1 <- 2 * precision * sensitivity / (precision + sensitivity)
+
+  list(
+    matrix = cm,
+    metrics = data.frame(
+      Metric = c("Accuracy", "Sensitivity / Recall", "Specificity", "Precision", "F1-score"),
+      Value = round(c(accuracy, sensitivity, specificity, precision, f1), 4)
+    )
+  )
+}
+
+plot_missing_optional <- function(message_text) {
+  plot.new()
+  text(0.5, 0.5, message_text, cex = 0.9)
+}
+```
+
+
+
+
+\newpage
+
+# Linear Models (Regression Analysis) 
+
+```{r load-data-lm, include=FALSE}
+df_raw <- read.csv("spotify_songs_preprocessed.csv",
+               header = TRUE, stringsAsFactors = FALSE)
+```
+
+## The response variable
+
+To determine which variable to choose as the response variable for the linear model, we need to look at the continuous numerical variables. In our case, the response variable selected for the regression analysis is danceability. 
+
+Danceability is selected as the response variable in the linear regression model. This variable represents the degree to which a song is suitable for dancing, integrating multiple musical dimensions such as rhythm, temporal stability, and perceived intensity.
+
+The choice of danceability is justified from both an analytical and a practical perspective. First, it is a composite variable that synthesizes different acoustic characteristics into a single, interpretable indicator, making it a relevant target within music analysis. Second, the estimated model shows greater explanatory power compared to other possible response variables considered, indicating that the available variables better explain this attribute.
+
+Finally, danceability has applied interest in contexts such as music recommendation systems or playlist generation, where it is useful to understand which characteristics influence a song's danceability.
+
+
+## The predictor variable
+
+To model the danceability response variable, we start by making a multiple linear regression model that includes all the available variables in the data set:
+
+```{r full-model, message=FALSE, warning=FALSE}
+tipos <- sapply(df_raw, class)
+
+varCat <- names(tipos)[tipos %in% c("character", "factor")]
+
+for (var in varCat) {
+  df_raw[[var]] <- as.factor(as.character(df_raw[[var]]))
+}
+
+num_vars <- sapply(df_raw, is.numeric)
+
+df_raw[num_vars] <- lapply(df_raw[num_vars], function(x) {
+  x[is.infinite(x)] <- NA
+  x
+})
+
+df_clean <- na.omit(df_raw)
+
+modelo_completo <- lm(danceability ~ ., data = df_clean)
+```
+
+From this initial model, an automatic variable selection procedure was applied using the step() method of R:
+
+```{r step-model, message=FALSE, warning=FALSE}
+modelo_step <- step(modelo_completo, trace = 0)
+summary(modelo_step) 
+```
+
+From the summary of the model, we observe that several variables present statistically significant coefficients (p < 0.05): track_popularity (Popular), month, playlist_genre (Pop and Rock), type_of_artist (Soloist_Man), energy, speechiness, acousticness, liveness, valence, tempo
+
+To verify if the simplification of the model implied a significant loss of information, we use ANOVA:
+
+```{r anova-models, message=FALSE, warning=FALSE}
+anova(modelo_step, modelo_completo) 
+```
+
+The result shows a p-value of 0.7638, which indicates that there are no statistically significant differences between the full model and the reduced model.
+
+This implies that the model selected using step() manages to explain the variability of danceability in a comparable way to the full model, but using fewer variables.
+
+In conclusion, we include in our model the variables: track_popularity, month, playlist_genre, type_of_artist, energy, speechiness, acousticness, instrumentalness, liveness, valence, tempo. We exclude the variables: mode, key, artist_origin, loudness and duration_ms.
+
+
+## The assumptions of the linear model
+
+Linearity was evaluated by plotting residuals against fitted model values. The absence of systematic patterns suggests that the linear relationship is reasonably adequate.
+
+```{r residuals-plot, message=FALSE, warning=FALSE}
+plot(modelo_step, which = 1)
+```
+
+In the case of homoscedasticity and independence of residuals, we use the Breusch–Pagan and Breusch-Godfrey test to check if the variance of the residuals is constant or depends on the explanatory variables. If we do not reject the null hypothesis, our model would be correct. However, if the p-value is less than 0.05 and we reject the null hypothesis, we would have a problem.
+
+```{r bp-bg-tests, message=FALSE, warning=FALSE}
+lmtest::bptest(modelo_step)
+lmtest::bgtest(modelo_step)
+```
+
+The Breusch–Godfrey test shows no significant evidence of autocorrelation (p = 0.065), although the result is marginal. In contrast, the Breusch–Pagan test indicates the presence of heteroscedasticity (p < 0.001). We can assume that this is because non-constant variance is common in data on musical characteristics due to heterogeneity between genres and styles.
+
+To check the model normality, we do Shapiro-Wilk test:
+
+```{r shapiro-test, message=FALSE, warning=FALSE}
+shapiro.test(residuals(modelo_step))
+```
+
+The p-value is 4.138e-13. Consequently, we have evidence to reject the null hypothesis; our residuals are not normally distributed.
+
+Finally, to evaluate the multicollinearity of the model we use VIF (Variance Inflation Factor):
+
+```{r vif-test, message=FALSE, warning=FALSE}
+vif_table <- compute_vif(modelo_step)
+knitr::kable(vif_table,
+             booktabs = TRUE,
+             caption = "Coefficient-level VIF values for the selected linear model.",
+             row.names = FALSE) |>
+  kableExtra::kable_styling(latex_options = "hold_position", font_size = 8)
+```
+
+As we see, all the values are under 5. This indicates that multicollinearity is not a concern for the stability of the coefficients
+
+
+## The estimated model coefficients 
+
+```{r diagnostics-plot, message=FALSE, warning=FALSE}
+summary(modelo_step)
+```
+
+The estimated linear regression model has the following general form:
+
+danceability = b0 + b1 * valence + b2 * energy + … + bk * tempo
+
+Most of the variables included in the model are statistically significant (p < 0.05), which indicates evidence of a relationship with the response variable (danceability).
+- Highly significant (p < 0.001): valence, tempo, energy, speechiness, acousticness, playlist_genre (especially pop and rock) and track_popularity.
+- Significant (p < 0.05): month, liveness, type_of_artist (Soloist_Man).
+
+On the other hand, some categories are not significant (p > 0.05), such as instrumentalness, playlist_genre (rap, latin and r&b) and type_of_artist (Soloist_Woman). That suggests that their individual contribution is limited within the model.
+
+The estimated coefficients allow us to interpret the effect of each variable on danceability:
+
+- valence (b = +0.24): It is the predictor with the greatest impact. An increase in song positivity is associated with a notable increase in danceability.
+
+- tempo (b = −0.13): A higher tempo is associated with lower danceability, suggesting that excessively fast songs may be less danceable.
+
+- energy (b = −0.11): Very high energy levels reduce danceability, possibly because they are associated with more intense styles.
+
+- speechiness (b = +0.12): Greater presence of spoken voice is related to greater danceability.
+
+- acousticness (b = −0.09): More acoustic songs tend to be less danceable.
+
+- playlist_genre_rock (b = −0.18): It is the strongest categorical effect, indicating that the rock genre has less danceability compared to the reference category.
+
+- playlist_genre_pop (b = −0.06): Pop genre has also less danceability compared to the reference category.
+
+- track_popularityPopular (b = +0.02):Popular songs tend to be slightly more danceable.
+
+- Less significant values: month (b = +0.002, tiny increase in danceability as the year progresses), playlist_genre_latin (b = +0.003), playlist_genre_r&b (b = -0.019), playlist_genre_rap (b = +0.022), type_of_artist_soloist_man (b = +0.018), type_of_artist_soloist_women (b = +0.012), instrumentalness (b = +0.024) and liveness (b = -0.049).
+
+
+Our final model is:
+
+danceability = 0.66 + 0.24 * valence - 0.13 * tempo - 0.11 * energy + 0.12 * speechiness - 0.09 * acousticness - 0.18 * playlist_genre_rock - 0.06 * playlist_genre_pop + 0.02 * track_popularityPopular + 0.002 * month + 0.003* playlist_genre_latin - 0.019 * playlist_genre_r&b + 0.022* playlist_genre_rap + 0.018 * type_of_artist_soloist_man  + 0.012 * type_of_artist_soloist_women + 0.024 * instrumentalness - 0.049*liveness 
+
+
+The model presents the following metrics:
+- R² = 0.3684
+
+- Adjusted R² = 0.3632
+
+- Residual standard error = 0.1353
+
+- F-statistic significant (p < 2.2e-16)
+
+
+This indicates that approximately 36.8% of the variability in danceability is explained by the variables included in the model. We can say that it is a normal result considering that we are dealing with songs (artistic content).
+
+The global F test indicates that the model is statistically significant. At least one of the explanatory variables has an effect on the response variable.
+
+
+## Diagnostic plots and anomalies detection 
+
+To analyze residual behavior, we use plot() function on R to graphically watch the linearity, homoscedasticity and normality of the model. Also, we look at Cook's Distance graphs to detect anomalies and influential observations.
+
+```{r cooks-distance, message=FALSE, warning=FALSE}
+par(mfrow = c(2, 2))
+plot(modelo_step)
+par(mfrow = c(1, 1))
+
+cooks <- cooks.distance(modelo_step)
+head(cooks, n = 20)
+
+df_cooks <- data.frame(
+  index = 1:length(cooks),
+  cooks = cooks
+)
+
+# Umbral típico
+threshold <- 4 / nrow(df_clean)
+
+ggplot(df_cooks, aes(x = index, y = cooks)) +
+  geom_segment(aes(xend = index, yend = 0), alpha = 0.6) +
+  
+  # Puntos influyentes
+  geom_point(data = subset(df_cooks, cooks > threshold),
+             aes(x = index, y = cooks),
+             color = "red", size = 2) +
+  
+  geom_hline(yintercept = threshold, color = "red", linetype = "dashed") +
+  
+  labs(
+    title = "Detección de observaciones influyentes (Cook's Distance)",
+    subtitle = "Puntos en rojo superan el umbral 4/n",
+    x = "Observación",
+    y = "Cook's Distance"
+  ) +
+  theme_minimal()
+
+df_cooks_sorted <- df_cooks[order(-df_cooks$cooks), ]
+
+ggplot(df_cooks_sorted[1:50, ], aes(x = reorder(index, -cooks), y = cooks)) +
+  geom_col() +
+  geom_hline(yintercept = threshold, color = "red", linetype = "dashed") +
+  labs(
+    title = "Top 50 observaciones más influyentes",
+    x = "Observación",
+    y = "Cook's Distance"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle=45))
+```
+
+In the Residuals vs Fitted plot, the blue line remains fairly horizontal and close to the zero axis. This indicates that the relationship between the predictor variables and the response is predominantly linear, and there are no obvious patterns (such as U curves).
+
+Most of the points in the Normal Q-Q plot follow the 45-degree line, suggesting that the residuals are approximately normally distributed. However, a slight deviation is observed at the extremes (especially in the lower tail with points 1070, 932, and 1373), indicating a distribution with slightly heavier tails than normal.
+
+The Scale-Location plot evaluates whether the variation of the residuals is constant. We can observe a random distribution of points. But as we saw before in the Breusch–Pagan test results, we have a little heteroscedasticity.
+
+In the Residuals vs Leverage graph, we find an outlier. 1070 stands out for having a high negative standardized residual (close to -4). This identifies it as an outlier that the model fails to predict well. There are some observations to the right of the X-axis on the leverage graph, but none appear to have a combination of high residual and high leverage that crosses the critical Cook Distance lines.
+
+In the Cook distance plots, we identified multiple observations that exceed the statistical threshold of 4/n (represented in red in the detection plot). However, observation 1070 is the only one that shows a truly isolated and prominent peak of influence, reaching a Cook distance close to 0.0175.
+
+
+## Interpretation of results
+
+The final regression model manages to explain approximately 36.32% of the variability in the "danceability" of the songs (R² adjusted = 0.3632). While this is a moderate predictive capacity, the model is highly significant (p < 2.2 × 10^-16), allowing us to draw valuable conclusions about what elements make a song more or less suitable for the dance floor. 
+
+When analyzing the coefficients, two factors stand out for their strong influence and high statistical significance: valence and the rock genre. Valence (with a coefficient of 0.243) is the most powerful positive predictor. In practical terms, this means that the more positive or euphoric songs are higher in levels of danceability. The rock genre acts as the main detractor of danceability in this dataset. This genre penalizes the dance score by -0.180 points compared to the reference category (probably EDM or similar), which is logical considering that rock usually prioritizes complex or less linear rhythmic structures than club music. 
+
+If we observe the behavior of tempo and energy, contrary to the popular intuition that "faster is more danceable," we see that the model shows a negative effect of tempo (-0.129) and energy (-0.114). This suggests that, once other variables are controlled, extremely fast or loud songs can become more difficult to dance to. On the other hand, speechiness (0.122) has a relevant positive impact. This indicates that the presence of spoken elements enhances the song's ability to encourage movement. In contrast, acousticness (-0.091) reduces danceability, confirming that synthetic and produced arrangements tend to be perceived as more danceable than traditional acoustic instruments. 
+
+A male solo artist contributes an increase of 0.018 to danceability and being a popular song (track_popularity) also adds a small bonus of 0.021. Although these effects are statistically significant, their practical weight is minor compared to the intrinsic characteristics of the sound. Finally, month has an almost negligible impact.
+
+In summary, the profile of the "ideal" song to maximize danceability according to this model is a track with high positive valence, a moderate tempo, the presence of rhythmic vocal elements (speechiness), and preferably one that avoids the rock genre and purely acoustic instrumentation. The model suggests that dancing is more closely linked to feelings of joy and rhythmic clarity than to pure speed or sound intensity.
+
+\newpage
+
+# Logistic Regression (Binary Classification)
+
+```{r lr-setup, include=FALSE}
+dades <- df_raw
+dades$track_popularity <- as.factor(dades$track_popularity)
+```
+
+## Response Variable
+
+The target variable is `track_popularity`, which has been transformed into two categories: Popular (42.9%) and Non-popular (57.1%).
+
+The goal of the model is to estimate the probability that a song will be popular. Since the variable is binary, logistic regression is the appropriate approach, as it directly models probabilities rather than continuous values.
+
+## Initial Exploration
+
+```{r lr-exploration, message=FALSE, warning=FALSE}
+dades %>%
+  count(track_popularity) %>%
+  mutate(prop = n / sum(n))
+
+ggplot(dades, aes(x = track_popularity)) +
+  geom_bar() +
+  labs(
+    title = "Distribution of the response variable",
+    x = "Popularity",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+## Model Fitting
+
+```{r lr-fit, message=FALSE, warning=FALSE}
+modelo_log <- glm(track_popularity ~ ., data = dades, family = binomial)
+summary(modelo_log)
+```
+
+All available variables from the dataset have been included. However, the model shows that only some of them have a significant effect with a p-value < 0.05.
+
+Most significant variables:
+
+- `playlist_genre` (p < 0.001 in several cases)
+- `loudness` (p = 1.63e-10), being one of the most influential
+- `energy` (p = 1.38e-05)
+- `danceability` (p = 0.0046)
+- `speechiness` (p = 0.0020)
+- `instrumentalness` (p = 0.00056)
+- `tempo` (p = 0.0092)
+- `duration_ms` (p = 0.00035)
+
+Variables such as `mode`, `key`, `liveness`, or `valence` have high p-values (> 0.3), so they do not provide clear evidence of a relationship with popularity.
+
+This suggests that the popularity of the song is more influenced by acoustic characteristics and genre.
+
+## Model Adequacy
+
+```{r lr-adequacy, message=FALSE, warning=FALSE}
+hl_test <- hosmer_lemeshow_test(modelo_log$y, fitted(modelo_log), g = 10)
+knitr::kable(hl_test,
+             booktabs = TRUE,
+             caption = "Hosmer-Lemeshow goodness-of-fit test.",
+             row.names = FALSE) |>
+  kableExtra::kable_styling(latex_options = "hold_position")
+
+anova(modelo_log, test = "Chisq")
+
+null_log <- glm(track_popularity ~ 1, data = dades, family = binomial)
+1 - logLik(modelo_log) / logLik(null_log)
+```
+
+We check whether the logistic model fits the data correctly. Using the Hosmer-Lemeshow test, we obtain a p-value of 0.4841. In this test, a high p-value is a positive result, since the null hypothesis states that the model fits the data well—that is, that the probabilities estimated by the model are similar to those actually observed. Therefore, the p-value obtained indicates that there is no poor fit, so the null hypothesis is not rejected.
+
+## Odds Ratios
+
+```{r lr-odds, message=FALSE, warning=FALSE}
+exp(coef(modelo_log))
+
+suppressMessages(exp(confint(modelo_log)))
+
+tabla_or <- tidy(modelo_log) %>%
+  mutate(
+    odds_ratio = exp(estimate),
+    OR_inf = exp(estimate - 1.96 * std.error),
+    OR_sup = exp(estimate + 1.96 * std.error)
+  )
+
+print(tabla_or, n = 27)
+```
+
+Analyzing the odds ratios:
+
+Variables with positive effect:
+
+- `loudness` (OR ≈ 365): It is the strongest predictor. An increase in loudness greatly increases the likelihood of a song becoming popular. This suggests that songs with higher sound intensity have much greater visibility or impact.
+- `danceability` (OR ≈ 2.81, p = 0.0046): Making a song more danceable nearly triples its chances of success.
+- `tempo` (OR ≈ 2.01, p = 0.0092): Faster tempos double the odds.
+
+Variables with negative effect:
+
+- `energy` (OR ≈ 0.13, p < 0.001): An increase in energy strongly reduces the probability (≈ 87% lower odds).
+- `speechiness` (OR ≈ 0.23, p = 0.002): A higher spoken component reduces the probability by around 77%.
+- `instrumentalness` (OR ≈ 0.40, p < 0.001): Instrumental songs have a lower probability of success.
+- `duration_ms` (OR ≈ 0.21, p < 0.001): Longer songs significantly reduce the probability of popularity.
+
+Categorical variables:
+
+- `playlist_genre_rock` (OR ≈ 3.52, p < 0.001)
+- `playlist_genre_pop` (OR ≈ 2.80, p < 0.001)
+- `playlist_genre_rap` (OR ≈ 2.37, p < 0.001)
+
+These genres clearly increase the probability compared to the base category.
+
+## Predicted Probabilities
+
+```{r lr-probs, message=FALSE, warning=FALSE}
+dades <- dades %>%
+  mutate(prob_pred = predict(modelo_log, type = "response"))
+
+head(dades[, c("track_popularity", "danceability", "energy",
+               "loudness", "playlist_genre", "prob_pred")])
+
+ggplot(dades, aes(x = prob_pred)) +
+  geom_histogram(bins = 30) +
+  labs(
+    title = "Distribution of predicted probabilities",
+    x = "Predicted probability",
+    y = "Frequency"
+  ) +
+  theme_minimal()
+```
+
+There are songs that appear to be well predicted when others are not. In this case of a sample of 6 songs, 4 are well predicted and 2 not.
+
+Song 1 has an estimated probability of popularity of 53.3%, with a high danceability score of 0.636, high energy score of 0.822, and high loudness score of 0.879, and belongs to the pop genre.
+
+Song 2 has an estimated probability of popularity of 15.1%, with a very high energy score of 0.949, but unlike Song 1, it has a relatively high instrumental score of 0.254 and an acoustic score of 0.201, which reduce the probability of popularity according to the model.
+
+Then there are cases where the database records do not match the model's predictions.
+
+Song 3 is marked as popular, while the model predicts the opposite with a probability of 36.9%. Despite having variables considered influential in popularity with high values—such as danceability at 0.633, loudness at 0.909, and energy at 0.950—this is not sufficient.
+
+Song 5 is the exact opposite, marked in the database as unpopular but predicted by the model to be popular with a 63.7% probability. This is because it contains high values for influential variables with positive effects, such as very high danceability (0.952) and high loudness (0.848).
+
+These differences suggest that for certain songs, there are external factors not included in the database that would allow for more accurate predictions.
+
+## Classification and Confusion Matrix
+
+```{r lr-classification, message=FALSE, warning=FALSE}
+dades <- dades %>%
+  mutate(
+    pred_clase  = ifelse(prob_pred >= 0.5, 1, 0),
+    pred_factor = factor(pred_clase, levels = c(0, 1), labels = c("No", "Si"))
+  )
+
+dades$track_pop_bin <- factor(
+  ifelse(as.character(dades$track_popularity) == "Non-popular", "No", "Si"),
+  levels = c("No", "Si")
+)
+
+cm_res <- classification_metrics(dades$pred_factor, dades$track_pop_bin, positive = "Si")
+
+knitr::kable(as.data.frame.matrix(cm_res$matrix),
+             booktabs = TRUE,
+             caption = "Confusion matrix for the 0.50 probability threshold.") |>
+  kableExtra::kable_styling(latex_options = "hold_position")
+
+knitr::kable(cm_res$metrics,
+             booktabs = TRUE,
+             caption = "Classification metrics for the 0.50 probability threshold.",
+             row.names = FALSE) |>
+  kableExtra::kable_styling(latex_options = "hold_position")
+```
+
+The model correctly classifies 64% of cases and it performs better at detecting non-popular songs (75%) than popular ones (49.6%). It has moderate discriminatory power. The model clearly outperforms chance of 0.5, but does not reach high levels of greater than 0.8.
+
+## ROC Curve and AUC
+
+```{r lr-roc, message=FALSE, warning=FALSE, fig.height=5}
+roc_obj <- pROC::roc(dades$track_pop_bin, dades$prob_pred,
+                     levels = c("No", "Si"), direction = "<", quiet = TRUE)
+pROC::auc(roc_obj)
+
+plot(roc_obj, main = "ROC Curve")
+abline(a = 0, b = 1, lty = 2, col = "gray")
+```
+
+```{r lr-roc-thresholds, message=FALSE, warning=FALSE, fig.height=5}
+roc_coords <- data.frame(
+  threshold = roc_obj$thresholds,
+  sensitivity = roc_obj$sensitivities,
+  specificity = roc_obj$specificities
+)
+roc_coords <- roc_coords[is.finite(roc_coords$threshold), ]
+
+best_threshold <- pROC::coords(
+  roc_obj,
+  x = "best",
+  best.method = "youden",
+  ret = c("threshold", "sensitivity", "specificity"),
+  transpose = FALSE
+)
+best_threshold <- as.data.frame(best_threshold)
+best_threshold_value <- as.numeric(best_threshold$threshold[1])
+
+plot(roc_coords$threshold, roc_coords$sensitivity,
+     type = "l", ylim = c(0, 1),
+     xlab = "Threshold", ylab = "Value",
+     main = "Sensitivity and Specificity by Threshold")
+lines(roc_coords$threshold, roc_coords$specificity, lty = 2)
+abline(v = best_threshold_value, lty = 3)
+legend("right",
+       legend = c("Sensitivity", "Specificity", "Best threshold"),
+       lty = c(1, 2, 3), bty = "n")
+
+knitr::kable(best_threshold,
+             booktabs = TRUE,
+             caption = "Threshold selected by Youden's criterion.",
+             row.names = FALSE) |>
+  kableExtra::kable_styling(latex_options = "hold_position")
+```
+
+The ROC curve is plotted, showing the relationship between sensitivity—the ability to detect popular songs—and 1 − specificity—the proportion of false positives. In this case, the curve lies clearly above the diagonal line, which represents random classification with a value of 0.5, indicating that the model is indeed capable of distinguishing between popular and non-popular songs. However, the separation is not significantly high, so the performance remains moderate. With an AUC value of 0.6852, the model is 68.52% more likely to assign a higher probability to a popular song than to a non-popular one. Therefore, the model demonstrates moderate performance relative to chance, but it still makes quite a few classification errors.
+
+The sensitivity/specificity plot shows the trade-off between sensitivity and specificity as a function of the cutoff value. With a threshold of 0.5, we obtain approximate values of 50% sensitivity and 75% specificity, but it can be seen that with a lower threshold value, at 0.45, a better balance between the two is achieved, ranging from 60% to 65%. With a threshold of 0.5, the model identifies unpopular songs much better than popular ones.
+
+The ROC curve overview displays the exact values from the interpretation of the previous graph, with a sensitivity of 52.1% and a specificity of 74.1%. It also shows the threshold where the best balance between the two is achieved, at 0.481. Therefore, lowering the threshold would allow the model to detect more popular songs, but would increase false positives. Conversely, raising the threshold would cause the model to classify fewer songs as popular.
+
+Therefore, the ROC curve confirms that the model has the ability to distinguish between popular and non-popular songs, although this ability is moderate; with an AUC of 0.6852, the model's variables provide useful information to explain popularity but not in a comprehensive manner.
+
+## Simple Model Comparison
+
+```{r lr-simple, message=FALSE, warning=FALSE}
+modelo_simple <- glm(track_pop_bin ~ 1, data = dades, family = binomial)
+summary(modelo_simple)
+
+ggplot(dades, aes(x = danceability, y = as.numeric(track_pop_bin) - 1)) +
+  geom_jitter(height = 0.05, width = 0, alpha = 0.35) +
+  stat_smooth(
+    method = "glm",
+    method.args = list(family = "binomial"),
+    se = TRUE
+  ) +
+  labs(
+    title = "Fitted logistic curve",
+    x = "Danceability",
+    y = "Probability of being popular"
+  ) +
+  theme_minimal()
+```
+
+In this section we see if the model actually contributes, comparing it to a fitted model with no explanatory variables, only the intercept. With a value Intercept = −0.2865 (p = 3.17e-10), being the same as the logit for the database, we see this model matches the actual proportion of popular songs. Comparing it to the full model with a Null deviance of 2688.3 and a Residual deviance of 2473.6 respectively, it is observed that the full model improves the results although it is just moderate.
+
+## Diagnostic Assessment
+
+```{r lr-diagnostics, message=FALSE, warning=FALSE}
+res_dev <- residuals(modelo_log, type = "deviance")
+
+ggplot(data.frame(fitted = fitted(modelo_log), resid = res_dev),
+       aes(x = fitted, y = resid)) +
+  geom_point(alpha = 0.6) +
+  geom_hline(yintercept = 0, linetype = 2, color = "red") +
+  labs(
+    title = "Deviance residuals vs fitted values",
+    x = "Fitted values",
+    y = "Deviance residuals"
+  ) +
+  theme_minimal()
+
+cooks_lr   <- cooks.distance(modelo_log)
+df_cooks_lr <- data.frame(index = seq_along(cooks_lr), cooks = cooks_lr)
+threshold_lr <- 4 / nrow(dades)
+
+ggplot(df_cooks_lr, aes(x = index, y = cooks)) +
+  geom_segment(aes(xend = index, yend = 0), alpha = 0.6) +
+  geom_point(data = subset(df_cooks_lr, cooks > threshold_lr), size = 2) +
+  geom_hline(yintercept = threshold_lr, color = "red", linetype = "dashed") +
+  labs(
+    title = "Cook's Distance",
+    subtitle = "Observations above the red line are potentially influential",
+    x = "Observation",
+    y = "Cook's distance"
+  ) +
+  theme_minimal()
+```
+
+Residual deviance is calculated by taking the difference between the observed values and the model's predictions in terms of their contribution to the deviance.
+
+In a well-fitting model, the residuals should be randomly distributed around 0. In this case, no clear systematic patterns are observed, suggesting that the model reasonably captures the relationship between explanatory variables and popularity. However, some dispersion is evident, which is consistent with the model's moderate performance, with an AUC of 0.685 and an accuracy of 64.38%.
+
+We also calculate Cook's distance, which quantifies the influence of each observation on the overall model fit. In this case, most observations have low influence, indicating general model stability; removing them would not result in a significant change.
+
+Overall, the model is well-fitted, with a few influential observations, though not enough to significantly affect the results. The main limitation of the model is not the pointwise fit, but its moderate explanatory power, as evidenced by the results of a null deviance of 2688.3 and a residual deviance of 2473.6, with a difference of 214.7, resulting in a pseudo R² of 214.7 / 2688.3 ≈ 0.08.
+
+Overall, the model is useful for identifying general trends, but not for highly accurate predictions at the individual level, given an accuracy of 64.38% and a low sensitivity of 0.496.
+
+\newpage
+
+# Association Rules
+
+Association rule mining is used here to detect co-occurrence patterns between categorical or discretized track attributes. Each Spotify song is treated as one transaction, and each variable level becomes an item. The analysis follows the course methodology: transform the data into transactions, mine rules with Apriori, filter by quality metrics, prune redundancy, and interpret only the most relevant patterns.
+
+## Transactional Structure of the Data
+
+### Variable Selection
+
+The analysis uses `r nrow(df_raw)` tracks and `r ncol(df_raw)` variables from the preprocessed Spotify dataset. The selected direct categorical variables are `track_popularity`, `playlist_genre`, `type_of_artist`, `artist_origin`, and `mode`. These variables already define discrete items. Numerical audio variables are converted into levels before mining.
+
+The variables `key` and `month` are excluded because they fragment the item space into many low-support categories and add little interpretive value for this specific rule-mining objective. Raw numerical variables are not directly valid as transaction items, so they are discretized.
+
+### Discretization of Numerical Audio Features
+
+```{r discretize-ar, include=FALSE}
+num_cols <- c("danceability", "energy", "loudness", "speechiness",
+              "acousticness", "liveness", "valence", "tempo", "duration_ms")
+disc_labels <- c("Low", "Medium", "High")
+df_disc <- df_raw
+
+for (col in num_cols) {
+  brks <- unique(quantile(df_raw[[col]], probs = c(0, 1/3, 2/3, 1), na.rm = TRUE))
+  if (length(brks) >= 3) {
+    df_disc[[paste0(col, "_level")]] <- cut(
+      df_raw[[col]], breaks = brks,
+      labels = disc_labels[seq_len(length(brks) - 1)],
+      include.lowest = TRUE)
+  }
+}
+
+df_disc$instrumentalness_level <- cut(
+  df_raw$instrumentalness,
+  breaks = c(-Inf, 0.1, Inf),
+  labels = c("Low", "High"),
+  include.lowest = TRUE)
+
+disc_vars <- grep("_level$", names(df_disc), value = TRUE)
+
+bin_counts <- do.call(rbind, lapply(disc_vars, function(v) {
+  tbl <- table(df_disc[[v]])
+  data.frame(
+    Variable = v,
+    Level = names(tbl),
+    Count = as.integer(tbl),
+    row.names = NULL
+  )
+}))
+```
+
+All standard numerical audio features are discretized into terciles (`Low`, `Medium`, `High`) to obtain interpretable and balanced items. `instrumentalness` is treated separately because it is strongly zero-inflated: values up to 0.1 are classified as `Low`, and higher values as `High`.
+
+```{r bin-size-table-ar, results='asis'}
+kable(bin_counts, booktabs = TRUE,
+      caption = "Discretization counts for the numerical audio-feature levels.",
+      row.names = FALSE) |>
+  kable_styling(latex_options = c("hold_position", "repeat_header"),
+                font_size = 8)
+```
+
+### Transactional Encoding
+
+```{r build-transactions-ar, include=FALSE}
+cat_direct <- c("track_popularity", "playlist_genre",
+                "type_of_artist", "artist_origin", "mode")
+
+df_disc$mode <- factor(df_disc$mode,
+                       levels = c(0, 1),
+                       labels = c("minor", "major"))
+
+for (v in cat_direct) df_disc[[v]] <- as.factor(df_disc[[v]])
+for (v in disc_vars)  df_disc[[v]] <- as.factor(df_disc[[v]])
+
+item_df <- df_disc[, c(cat_direct, disc_vars)]
+dtrans  <- as(item_df, "transactions")
+```
+
+The transactional database contains `r length(dtrans)` transactions and `r length(itemLabels(dtrans))` items. Each transaction corresponds to one song and contains one item per selected variable or discretized feature.
+
+```{r item-freq-plot-ar, fig.cap="Marginal item frequency for items with support above 5\\%."}
+itemFrequencyPlot(dtrans, support = 0.05, cex.names = 0.6,
+                  main = "Item Frequency (support > 5%)")
+```
+
+This plot is used as a sanity check: it verifies that the main genre, popularity, artist, origin and audio-level items have enough support to be meaningful in the rule-mining process.
+
+## Algorithm and Threshold Selection
+
+### Algorithm: Apriori
+
+Apriori is selected because it is the standard algorithm in the course material for mining association rules from binary transactions. Its key advantage is the anti-monotone property of support: if an itemset is infrequent, all its supersets can be discarded.
+
+### Threshold Justification
+
+A two-step strategy is used. First, a broad run with support 0.05 explores the rule space. Then, a refined run with support 0.08 keeps only more frequent patterns. Confidence is fixed at 0.60, and a final lift filter of 1.2 removes associations close to independence.
+
+```{r apriori-runs-ar, include=FALSE}
+rules_broad <- apriori(
+  dtrans,
+  parameter = list(support = 0.05, confidence = 0.60, minlen = 2, maxlen = 5),
+  control   = list(verbose = FALSE))
+
+q_b <- quality(rules_broad)
+
+rules_refined <- apriori(
+  dtrans,
+  parameter = list(support = 0.08, confidence = 0.60, minlen = 2, maxlen = 5),
+  control   = list(verbose = FALSE))
+
+run_summary <- data.frame(
+  Run = c("Broad exploratory run", "Refined run"),
+  Support = c(0.05, 0.08),
+  Confidence = c(0.60, 0.60),
+  Rules = c(length(rules_broad), length(rules_refined)),
+  Median_Lift = c(round(median(q_b$lift), 3), round(median(quality(rules_refined)$lift), 3))
+)
+```
+
+```{r apriori-summary-table-ar, results='asis'}
+kable(run_summary, booktabs = TRUE,
+      caption = "Apriori runs used to explore and refine the rule space.",
+      row.names = FALSE) |>
+  kable_styling(latex_options = "hold_position")
+```
+
+The refined run is used for the final analysis because it reduces the number of candidate rules while preserving frequent and reliable associations.
+
+## Redundancy Pruning and Rule Filtering
+
+```{r prune-ar, include=FALSE}
+subset.matrix <- is.subset(rules_refined, rules_refined, sparse = FALSE)
+subset.matrix[lower.tri(subset.matrix, diag = TRUE)] <- NA
+redundant      <- colSums(subset.matrix, na.rm = TRUE) >= 1
+
+rules.pruned <- rules_refined[!redundant]
+rules.final  <- subset(rules.pruned, lift > 1.2)
+rules.final  <- sort(rules.final, by = "lift", decreasing = TRUE)
+
+pruning_summary <- data.frame(
+  Step = c("Rules after refined Apriori",
+           "Redundant rules removed",
+           "Rules after pruning",
+           "Final rules after lift > 1.2"),
+  Count = c(length(rules_refined),
+            sum(redundant),
+            length(rules.pruned),
+            length(rules.final))
+)
+```
+
+```{r pruning-summary-table-ar, results='asis'}
+kable(pruning_summary, booktabs = TRUE,
+      caption = "Rule reduction after redundancy pruning and lift filtering.",
+      row.names = FALSE) |>
+  kable_styling(latex_options = "hold_position")
+```
+
+Redundancy pruning removes rules that do not add information beyond a simpler rule with equal or higher confidence. The final set is therefore smaller, easier to interpret, and less repetitive.
+
+## Extracted Rules
+
+### Tabular Presentation
+
+The retained rules are sorted by lift after applying the following criteria: support at least 0.08, confidence at least 0.60, lift greater than 1.2, and redundancy removal.
+
+```{r rules-table-ar, results='asis'}
+if (length(rules.final) > 0) {
+  rules_df       <- as(rules.final, "data.frame")
+  rules_df$count <- round(rules_df$support * nrow(df_raw))
+  rules_df$support    <- round(rules_df$support,    3)
+  rules_df$confidence <- round(rules_df$confidence, 3)
+  rules_df$lift       <- round(rules_df$lift,       3)
+
+  if ("coverage" %in% names(rules_df)) {
+    rules_df$coverage <- round(rules_df$coverage, 3)
+  } else {
+    rules_df$coverage <- round(quality(rules.final)$coverage, 3)
+  }
+
+  display_df <- rules_df[, c("rules", "support", "confidence", "coverage", "lift", "count")]
+  names(display_df) <- c("Rule (LHS $\\Rightarrow$ RHS)", "Sup.", "Conf.", "Cov.", "Lift", "n")
+
+  n_show <- min(20, nrow(display_df))
+
+  knitr::kable(display_df[seq_len(n_show), ],
+        booktabs  = TRUE,
+        longtable = TRUE,
+        escape    = FALSE,
+        caption   = paste0("Top ", n_show,
+          " association rules sorted by lift ",
+          "(sup $\\geq$ 0.08, conf $\\geq$ 0.60, lift $>$ 1.2)."),
+        row.names = FALSE) |>
+    kableExtra::kable_styling(latex_options = c("hold_position", "repeat_header"),
+                  font_size = 7)
+} else {
+  knitr::kable(data.frame(Message = "No final rules satisfied the selected support, confidence and lift filters."),
+               booktabs = TRUE,
+               row.names = FALSE) |>
+    kableExtra::kable_styling(latex_options = "hold_position")
+}
+```
+
+### Visualisations
+
+```{r scatter-plot-ar, fig.cap="Support vs. lift for the retained rules; point transparency is proportional to confidence."}
+q <- quality(rules.final)
+if (length(rules.final) > 0) {
+  alpha_vals <- 0.20 + 0.80 * (q$confidence - min(q$confidence)) /
+                (max(q$confidence) - min(q$confidence) + 1e-9)
+  plot(q$support, q$lift,
+       col  = rgb(0, 0.25, 0.75, alpha = alpha_vals),
+       pch  = 19, cex = 1.3,
+       xlab = "Support", ylab = "Lift",
+       main = "Association Rules: Support vs. Lift")
+  abline(h = 1, lty = 2, col = "firebrick")
+  legend("topright",
+         legend = c("lift = 1", "rule"),
+         lty    = c(2, NA), pch = c(NA, 19),
+         col    = c("firebrick", rgb(0, 0.25, 0.75, 0.55)),
+         bty    = "n", cex = 0.85)
+} else {
+  plot_missing_optional("No final association rules were generated with the selected thresholds.")
+}
+```
+
+```{r twokey-plot-ar, fig.cap="Rule length vs. lift for the retained rules; point transparency is proportional to confidence."}
+q <- quality(rules.final)
+if (length(rules.final) > 0) {
+  sz   <- size(rules.final)
+  alph <- 0.20 + 0.80 * (q$confidence - min(q$confidence)) /
+           (max(q$confidence) - min(q$confidence) + 1e-9)
+  plot(jitter(sz, amount = 0.08), q$lift,
+       col  = rgb(0, 0.25, 0.75, alpha = alph),
+       pch  = 19, cex = 1.3,
+       xlab = "Rule length (LHS + RHS items)", ylab = "Lift",
+       main = "Rule Length vs. Lift",
+       xaxt = "n")
+  axis(1, at = sort(unique(sz)))
+  abline(h = 1, lty = 2, col = "firebrick")
+  legend("topright",
+         legend = c("lift = 1", "rule"),
+         lty    = c(2, NA), pch = c(NA, 19),
+         col    = c("firebrick", rgb(0, 0.25, 0.75, 0.55)),
+         bty    = "n", cex = 0.85)
+} else {
+  plot_missing_optional("No final association rules were generated with the selected thresholds.")
+}
+```
+
+```{r arulesviz-scatter-ar, fig.width=7, fig.height=5, fig.cap="arulesViz scatterplot: support and confidence, shaded by lift."}
+if (has_arulesViz && length(rules.final) > 0) {
+  plot(
+    rules.final,
+    method = "scatterplot",
+    measure = c("support", "confidence"),
+    shading = "lift"
+  )
+} else {
+  plot_missing_optional("arulesViz is not available or no final rules were generated.")
+}
+```
+
+The scatterplot confirms that the retained rules combine moderate support with confidence values clearly above the imposed threshold. The highest-lift rules are not necessarily the most frequent ones; they tend to appear in the upper-left area, where support is lower but the association is more specific. This shows why lift is useful as a complementary metric: it identifies rules that are not just common, but meaningfully stronger than expected under independence.
+
+```{r arulesviz-twokey-ar, fig.width=7, fig.height=5, fig.cap="arulesViz two-key plot of the retained rules."}
+if (has_arulesViz && length(rules.final) > 0) {
+  plot(
+    rules.final,
+    method = "two-key plot"
+  )
+} else {
+  plot_missing_optional("arulesViz is not available or no final rules were generated.")
+}
+```
+
+The two-key plot shows that the most relevant associations are mostly short rules of order 2 or 3. Longer rules do not systematically produce higher confidence or lift, so adding more items to the antecedent would mainly reduce interpretability without clearly improving quality. This supports the redundancy-pruning step and justifies focusing the interpretation on compact rules.
+
+```{r threshold-comparison-ar, fig.width=7, fig.height=4.5, fig.cap="Effect of support and confidence thresholds on the number of generated rules."}
+support_grid <- c(0.03, 0.05, 0.08, 0.10, 0.12)
+confidence_grid <- c(0.50, 0.60, 0.70, 0.80)
+threshold_grid <- expand.grid(support = support_grid, confidence = confidence_grid)
+threshold_grid$n_rules <- mapply(function(s, c) {
+  tmp <- apriori(
+    dtrans,
+    parameter = list(support = s, confidence = c, minlen = 2, maxlen = 5),
+    control = list(verbose = FALSE)
+  )
+  length(tmp)
+}, threshold_grid$support, threshold_grid$confidence)
+
+threshold_mat <- sapply(confidence_grid, function(c) {
+  threshold_grid$n_rules[threshold_grid$confidence == c]
+})
+
+matplot(support_grid, threshold_mat,
+        type = "b", pch = 19, lty = 1,
+        xlab = "Minimum support", ylab = "Number of rules",
+        main = "Threshold Sensitivity")
+legend("topright",
+       legend = paste("conf =", confidence_grid),
+       lty = 1, pch = 19, bty = "n", cex = 0.85)
+```
+
+The threshold-sensitivity plot shows the expected Apriori behaviour: the number of rules grows very quickly when the minimum support is lowered, especially for lower confidence thresholds. This validates the selected configuration. A support of 0.08 and confidence of 0.60 keeps enough rules for interpretation while avoiding the explosion of weak or overly specific rules that appears at lower support values.
+
+```{r graph-rules-ar, fig.width=7.5, fig.height=5.5, fig.cap="Graph representation of the top retained rules by lift."}
+rules_top_lift <- head(sort(rules.final, by = "lift", decreasing = TRUE),
+                       min(20, length(rules.final)))
+if (has_arulesViz && length(rules_top_lift) > 0) {
+  plot(
+    rules_top_lift,
+    method = "graph",
+    engine = "igraph"
+  )
+} else {
+  plot_missing_optional("arulesViz graph view is not available or no final rules were generated.")
+}
+```
+
+The graph representation highlights the most connected items in the top rules. `energy_level=High`, `energy_level=Low`, `danceability_level=Low`, and `type_of_artist=Group` act as central consequences or connectors, while genre items such as rock, rap and EDM appear as more specific antecedent nodes. The absence of `track_popularity` from this network visually reinforces that popularity is not a dominant rule-based outcome in this dataset.
+
+```{r grouped-rules-ar, fig.width=7.5, fig.height=5.5, fig.cap="Grouped representation of the top retained rules by lift."}
+if (has_arulesViz && length(rules_top_lift) > 0) {
+  plot(rules_top_lift, method = "grouped")
+} else {
+  plot_missing_optional("arulesViz grouped view is not available or no final rules were generated.")
+}
+```
+
+The grouped plot makes the thematic structure of the rules easier to read. Several rules share genre-based antecedents, especially EDM, rap and rock, while other groups are defined by combinations of audio features such as acousticness, valence, danceability and loudness. This supports the later interpretation into genre-defining rules, cross-feature audio profiles, and artist/origin-related patterns.
+
+```{r itemfreq-subsets-ar, fig.cap="Top-10 item frequencies within the Popular and Non-popular transaction subsets."}
+pop_idx    <- which(as.character(df_disc$track_popularity) == "Popular")
+nonpop_idx <- which(as.character(df_disc$track_popularity) == "Non-popular")
+par(mfrow = c(1, 2))
+itemFrequencyPlot(dtrans[pop_idx],    topN = 10, cex.names = 0.62,
+                  main = "Top items | Popular")
+itemFrequencyPlot(dtrans[nonpop_idx], topN = 10, cex.names = 0.62,
+                  main = "Top items | Non-popular")
+par(mfrow = c(1, 1))
+```
+
+## Interpretation of the Most Relevant Rules
+
+The final rules can be grouped into three main patterns. A relevant negative result is that `track_popularity` does not appear as a strong consequent: no frequent rule predicts popularity with confidence at least 0.60 and lift greater than 1.2. This supports the idea that popularity is not explained well by audio profile and genre metadata alone.
+
+### Theme 1 - Genre-defining rules
+
+Several high-lift rules are genre-confirmatory. Rock is strongly associated with low danceability and group artists; rap is associated with high speechiness; EDM is associated with high energy, medium tempo and European origin; and R&B is associated with low energy. These rules are useful mainly as validation of the transactional encoding because they match expected genre properties.
+
+### Theme 2 - Cross-feature audio profiles
+
+The most informative rules are those combining audio features without relying on genre labels. For example, high acousticness plus low valence points to low energy, describing melancholic acoustic tracks. Low danceability plus low acousticness points to high energy, describing intense non-acoustic tracks. Loudness and energy also appear strongly linked, which is expected but confirms consistency with the previous descriptive analysis.
+
+### Theme 3 - Artist and origin combined with audio features
+
+Rules involving artist type or origin add context to the audio profiles. Group artists combined with low acousticness tend to produce high-energy tracks, and European origin combined with low acousticness also points to high energy. These rules are partially informative because they connect metadata with the acoustic profile of the songs.
+
+## Rule Quality Discussion
+
+### Statistical Measures
+
+```{r quality-summary-ar, results='asis'}
+if (length(rules.final) > 0) {
+  q <- quality(rules.final)
+  leverage_vals <- interestMeasure(rules.final, measure = "leverage", transactions = dtrans)
+  conviction_vals <- interestMeasure(rules.final, measure = "conviction", transactions = dtrans)
+  finite_conviction <- conviction_vals[is.finite(conviction_vals)]
+  if (length(finite_conviction) == 0) finite_conviction <- NA_real_
+
+  qs <- data.frame(
+    Metric = c("Support", "Confidence", "Coverage", "Lift", "Leverage", "Conviction"),
+    Min    = round(c(min(q$support), min(q$confidence), min(q$coverage), min(q$lift),
+                     min(leverage_vals), min(finite_conviction, na.rm = TRUE)), 3),
+    Median = round(c(median(q$support), median(q$confidence), median(q$coverage), median(q$lift),
+                     median(leverage_vals), median(finite_conviction, na.rm = TRUE)), 3),
+    Max    = round(c(max(q$support), max(q$confidence), max(q$coverage), max(q$lift),
+                     max(leverage_vals), max(finite_conviction, na.rm = TRUE)), 3)
+  )
+  knitr::kable(qs, booktabs = TRUE,
+        caption = paste0("Summary of quality metrics for the ", length(rules.final), " retained rules."),
+        row.names = FALSE) |>
+    kableExtra::kable_styling(latex_options = "hold_position")
+} else {
+  knitr::kable(data.frame(Message = "No final rules available for quality summary."),
+               booktabs = TRUE,
+               row.names = FALSE) |>
+    kableExtra::kable_styling(latex_options = "hold_position")
+}
+```
+
+The final rules have moderate-to-high support, confidence above the imposed threshold, and lift clearly above independence. Coverage is included to show how often the antecedent applies, while leverage and conviction complement lift by checking absolute excess co-occurrence and implication strength.
+
+### Structural Quality and Practical Significance
+
+The refined Apriori run produced `r length(rules_refined)` rules. Redundancy pruning removed `r sum(redundant)` of them, leaving `r length(rules.pruned)` non-redundant rules before the lift filter and `r length(rules.final)` final rules after the lift filter. This reduction is important because Apriori usually creates many overlapping rules from the same frequent itemsets.
+
+In practical terms, the best contribution of the rule set is not the confirmation of genre stereotypes, but the detection of cross-feature audio profiles. These profiles can support playlist construction, content-based recommendation, and validation of genre labels. The main limitation is that popularity remains weakly associated with the available variables, suggesting that commercial success depends on external factors not captured in this dataset.

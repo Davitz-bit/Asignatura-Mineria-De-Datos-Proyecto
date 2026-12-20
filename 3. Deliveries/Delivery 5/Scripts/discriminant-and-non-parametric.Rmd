@@ -1,0 +1,1104 @@
+---
+title: "Spotify Songs Analysis - Section 17: Discriminant Analysis & Non-Parametric Discrimination"
+subtitle: "LDA - QDA - Naive Bayes - kNN"
+author: "David Barranquero - Ferran Blanchart - Anna Campderros"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    latex_engine: xelatex
+    keep_tex: false
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{float}
+  - \usepackage{array}
+  - \usepackage{xcolor}
+  - \floatplacement{figure}{H}
+---
+
+```{r global-options, include=FALSE}
+knitr::opts_chunk$set(
+  echo       = FALSE,
+  message    = FALSE,
+  warning    = FALSE,
+  fig.align  = "center",
+  fig.width  = 7,
+  fig.height = 4.5,
+  out.width  = "90%",
+  comment    = NA
+)
+```
+
+
+---
+
+```{r load-packages, include=FALSE}
+required_packages <- c(
+  "MASS", "klaR", "naivebayes", "VIM",
+  "dplyr", "ggplot2", "knitr", "kableExtra"
+)
+
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    paste0(
+      "Missing required package(s): ",
+      paste(missing_packages, collapse = ", "),
+      ". Please install them before knitting this Rmd."
+    ),
+    call. = FALSE
+  )
+}
+
+suppressPackageStartupMessages({
+  library(MASS)        # lda(), qda()
+  library(klaR)        # partimat()
+  library(naivebayes)  # naive_bayes()
+  library(VIM)         # kNN() with Gower distance
+  library(dplyr)       # loaded after MASS to keep dplyr::select active
+  library(ggplot2)
+  library(knitr)
+  library(kableExtra)
+})
+```
+
+
+```{r helper-functions, include=FALSE}
+# ── Stratified train / test split ─────────────────────────────────────────────
+stratified_split <- function(df, target_col, train_frac = 2/3, seed = 42) {
+  set.seed(seed)
+  classes <- unique(df[[target_col]])
+  train_idx <- c()
+  for (cl in classes) {
+    idx <- which(df[[target_col]] == cl)
+    n_train <- round(length(idx) * train_frac)
+    train_idx <- c(train_idx, sample(idx, n_train))
+  }
+  list(
+    train = df[ train_idx, ],
+    test  = df[-train_idx, ]
+  )
+}
+
+# ── Classification metrics from a confusion matrix ────────────────────────────
+# positive class must be the first level of the factor (or specified explicitly)
+compute_metrics <- function(actual, predicted, positive = NULL) {
+  lvls <- levels(factor(actual))
+  if (is.null(positive)) positive <- lvls[1]
+  negative <- lvls[lvls != positive]
+
+  TP <- sum(predicted == positive & actual == positive)
+  TN <- sum(predicted == negative & actual == negative)
+  FP <- sum(predicted == positive & actual == negative)
+  FN <- sum(predicted == negative & actual == positive)
+
+  acc       <- (TP + TN) / (TP + TN + FP + FN)
+  err       <- 1 - acc
+  recall    <- if ((TP + FN) > 0) TP / (TP + FN) else NA   # Sensitivity
+  spec      <- if ((TN + FP) > 0) TN / (TN + FP) else NA   # Specificity
+  precision <- if ((TP + FP) > 0) TP / (TP + FP) else NA
+  f1        <- if (!is.na(precision) && !is.na(recall) &&
+                   (precision + recall) > 0)
+                 2 * precision * recall / (precision + recall) else NA
+
+  list(Accuracy = round(acc, 4), Error_Rate = round(err, 4),
+       Recall = round(recall, 4), Specificity = round(spec, 4),
+       Precision = round(precision, 4), F1 = round(f1, 4))
+}
+
+# ── Pretty confusion matrix table ─────────────────────────────────────────────
+pretty_cm <- function(actual, predicted, caption = "Confusion Matrix") {
+  cm <- table(Predicted = predicted, Actual = actual)
+  kable(cm, caption = caption, booktabs = TRUE, format = "latex") %>%
+    kable_styling(latex_options = c("HOLD_position", "striped"), font_size = 9)
+}
+
+# ── Pretty metrics row ────────────────────────────────────────────────────────
+metrics_row <- function(model_name, actual, predicted, positive = NULL) {
+  m <- compute_metrics(actual, predicted, positive)
+  data.frame(
+    Model       = model_name,
+    Accuracy    = m$Accuracy,
+    Error_Rate  = m$Error_Rate,
+    Recall      = m$Recall,
+    Specificity = m$Specificity,
+    Precision   = m$Precision,
+    F1          = m$F1,
+    stringsAsFactors = FALSE
+  )
+}
+
+
+# ── Robust CSV reader without readr dependency ───────────────────────────────
+read_preprocessed_csv <- function(path) {
+  df <- read.csv(path, stringsAsFactors = FALSE, check.names = FALSE)
+  # If the CSV was saved with semicolons, read.csv() will produce a single column.
+  # In that case, retry with sep = ";".
+  if (ncol(df) == 1) {
+    df <- read.csv(path, sep = ";", stringsAsFactors = FALSE, check.names = FALSE)
+  }
+  df
+}
+```
+
+---
+
+# Data Loading and Dataset Overview {#data-loading}
+
+```{r load-data, include=FALSE}
+# ── Robust loading of the preprocessed dataset ────────────────────────────────
+# Priority order:
+#   1. Object 'spotify_songs_preprocessed' already in environment
+#   2. Object 'df_preprocessed' already in environment
+#   3. File 'spotify_songs_preprocessed.csv' in the working directory
+#   4. File 'df_preprocessed.csv' in the working directory
+
+if (exists("spotify_songs_preprocessed")) {
+  df_base <- spotify_songs_preprocessed
+  cat("Loaded from environment object: spotify_songs_preprocessed\n")
+} else if (exists("df_preprocessed")) {
+  df_base <- df_preprocessed
+  cat("Loaded from environment object: df_preprocessed\n")
+} else if (file.exists("spotify_songs_preprocessed.csv")) {
+  df_base <- read_preprocessed_csv("spotify_songs_preprocessed.csv")
+  cat("Loaded from file: spotify_songs_preprocessed.csv\n")
+} else if (file.exists("df_preprocessed.csv")) {
+  df_base <- read_preprocessed_csv("df_preprocessed.csv")
+  cat("Loaded from file: df_preprocessed.csv\n")
+} else {
+  stop(paste(
+    "Preprocessed dataset not found.",
+    "Please place 'spotify_songs_preprocessed.csv' in the working directory.",
+    sep = "\n"
+  ))
+}
+
+cat("Dimensions:", nrow(df_base), "rows x", ncol(df_base), "cols\n")
+```
+
+```{r prepare-df-model, include=FALSE}
+# ── Variable lists ─────────────────────────────────────────────────────────────
+num_vars <- c("danceability", "energy", "loudness", "speechiness",
+              "acousticness", "instrumentalness", "liveness",
+              "valence", "tempo", "duration_ms")
+
+cat_vars <- c("month", "mode", "key", "playlist_genre",
+              "type_of_artist", "artist_origin")
+
+target   <- "track_popularity"
+
+# ── Build modelling dataset ────────────────────────────────────────────────────
+df_model_preprocessed <- df_base %>%
+  select(all_of(c(target, num_vars, cat_vars))) %>%
+  mutate(
+    across(all_of(num_vars), as.numeric),
+    across(all_of(cat_vars), as.factor),
+    track_popularity = factor(track_popularity,
+                              levels = c("Popular", "Non-popular"))
+  ) %>%
+  filter(!is.na(track_popularity))
+
+cat("Final modelling dataset:", nrow(df_model_preprocessed),
+    "rows x", ncol(df_model_preprocessed), "cols\n")
+```
+
+The section uses the preprocessed dataset generated in the previous stages of the project.
+
+## Dataset Overview
+
+```{r dataset-overview}
+# Class distribution
+class_dist <- df_model_preprocessed %>%
+  count(track_popularity) %>%
+  mutate(Proportion = round(n / sum(n), 3)) %>%
+  rename(Class = track_popularity, Count = n)
+
+kable(class_dist,
+      caption = "Class distribution of track\\_popularity",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+The target variable is moderately imbalanced: Non-popular tracks represent 57.1% of the dataset, while Popular tracks represent 42.9%. Therefore, Accuracy must be interpreted together with Recall, Precision and F1, because a model can obtain acceptable global accuracy while still detecting the Popular class poorly.
+
+
+```{r variable-overview}
+# Summary of variable types
+var_summary <- data.frame(
+  Role = c(rep("Target", 1),
+           rep("Numerical predictor (min-max normalised)", length(num_vars)),
+           rep("Categorical predictor", length(cat_vars))),
+  Variable = c(target, num_vars, cat_vars),
+  stringsAsFactors = FALSE
+)
+
+kable(var_summary,
+      caption = "Variables used in the modelling stage",
+      booktabs = TRUE,
+      longtable = TRUE) %>%
+  kable_styling(latex_options = c("hold_position", "repeat_header"),
+                font_size = 9)
+```
+
+---
+
+# Train / Test Split {#split}
+
+```{r train-test-split}
+# Stratified 2/3 - 1/3 split (seed matches project style)
+splits <- stratified_split(df_model_preprocessed,
+                           target_col  = "track_popularity",
+                           train_frac  = 2/3,
+                           seed        = 42)
+
+df_train <- splits$train
+df_test  <- splits$test
+
+cat("Training set:", nrow(df_train), "rows\n")
+cat("Test set    :", nrow(df_test),  "rows\n\n")
+
+# Verify class balance
+split_balance <- bind_rows(
+  df_train %>% count(track_popularity) %>%
+    mutate(Set = "Train", Prop = round(n / sum(n), 3)),
+  df_test  %>% count(track_popularity) %>%
+    mutate(Set = "Test",  Prop = round(n / sum(n), 3))
+) %>% rename(Class = track_popularity, Count = n)
+
+kable(split_balance,
+      caption = "Class balance in train and test sets",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+The stratified split preserves the original class distribution almost exactly: Popular is 42.9% in training and 42.8% in test, while Non-popular is around 57.1-57.2%. This makes the test evaluation comparable to the training data and avoids introducing an additional sampling bias.
+
+
+---
+
+# Exploratory Class Separation {#exploration}
+
+The following table and density plots are used to identify which numerical variables separate the two classes more clearly before fitting the classifiers.
+
+## Separation Table
+
+```{r separation-table}
+# Univariate between/within variance separation (following LDAPractica.R style)
+class_vec <- df_model_preprocessed$track_popularity
+
+separation_df <- lapply(num_vars, function(v) {
+  x     <- df_model_preprocessed[[v]]
+  grand <- mean(x, na.rm = TRUE)
+  class_means <- tapply(x, class_vec, mean, na.rm = TRUE)
+  class_n     <- tapply(x, class_vec, length)
+
+  # Between-group variance (weighted)
+  vb <- sum(class_n * (class_means - grand)^2) / length(x)
+  # Within-group variance (pooled)
+  vw <- tapply(seq_along(x), class_vec, function(i) {
+    var(x[i], na.rm = TRUE)
+  })
+  vw <- sum((class_n - 1) * vw) / (length(x) - length(class_n))
+
+  data.frame(
+    Variable   = v,
+    Mean_Pop   = round(class_means["Popular"],     3),
+    Mean_NonPop= round(class_means["Non-popular"], 3),
+    Vb         = round(vb, 6),
+    Vw         = round(vw, 6),
+    Separation = round(vb / vw, 5)
+  )
+}) %>% bind_rows() %>%
+  arrange(desc(Separation))
+
+rownames(separation_df) <- NULL
+
+kable(separation_df,
+      caption  = "Univariate class-separation statistics (sorted by $V_B / V_W$)",
+      booktabs = TRUE,
+      col.names = c("Variable", "Mean (Popular)", "Mean (Non-popular)",
+                    "$V_B$", "$V_W$", "$V_B/V_W$"),
+      escape = FALSE) %>%
+  kable_styling(latex_options = c("hold_position", "striped"), font_size = 9)
+```
+The strongest univariate separation is obtained by `instrumentalness` ($V_B/V_W = 0.02152$), followed by `duration_ms` and `loudness`. In this dataset, Non-popular tracks have higher mean instrumentalness and slightly longer duration, while Popular tracks tend to be slightly louder. However, all ratios are small, suggesting weak separation when each variable is considered alone.
+
+
+
+## Top Variables Scatterplot with Class Centroids
+
+```{r top-variables-centroids, fig.height=4.5, fig.width=7}
+top2_sep <- separation_df$Variable[1:2]
+
+centroid_df <- df_model_preprocessed %>%
+  group_by(track_popularity) %>%
+  summarise(
+    x_centroid = mean(.data[[top2_sep[1]]], na.rm = TRUE),
+    y_centroid = mean(.data[[top2_sep[2]]], na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ggplot(df_model_preprocessed,
+       aes(x = .data[[top2_sep[1]]],
+           y = .data[[top2_sep[2]]],
+           colour = track_popularity)) +
+  geom_point(alpha = 0.35, size = 0.9, na.rm = TRUE) +
+  geom_point(data = centroid_df,
+             aes(x = x_centroid, y = y_centroid, colour = track_popularity),
+             inherit.aes = FALSE, size = 4, shape = 4, stroke = 1.2) +
+  scale_colour_manual(values = c("Popular" = "#1DB954", "Non-popular" = "#E8404A"),
+                      name = NULL) +
+  labs(x = top2_sep[1], y = top2_sep[2]) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+The centroids show some displacement, especially along `instrumentalness`, where the Non-popular centroid is higher than the Popular one. Nevertheless, the point clouds overlap strongly, so the two top variables alone do not create a clearly separable two-dimensional structure.
+
+
+
+## Density Plots - Top Discriminating Variables
+
+```{r density-plots, fig.height=5.5, fig.width=8}
+top4 <- separation_df$Variable[1:4]
+
+# Long format created with base R to avoid additional dependencies.
+density_df <- do.call(
+  rbind,
+  lapply(top4, function(v) {
+    data.frame(
+      Variable = v,
+      Value = df_model_preprocessed[[v]],
+      track_popularity = df_model_preprocessed$track_popularity,
+      stringsAsFactors = FALSE
+    )
+  })
+)
+density_df$Variable <- factor(density_df$Variable, levels = top4)
+
+ggplot(density_df, aes(x = Value, fill = track_popularity)) +
+  geom_density(alpha = 0.45, na.rm = TRUE) +
+  facet_wrap(~ Variable, scales = "free", ncol = 2) +
+  scale_fill_manual(values = c("Popular" = "#1DB954", "Non-popular" = "#E8404A"),
+                    name = NULL) +
+  labs(x = NULL, y = "Density") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom",
+        strip.text = element_text(face = "bold", size = 9))
+```
+The density plots confirm that `instrumentalness`, `duration_ms`, `loudness` and `energy` contain the clearest visual differences between classes. Even so, the distributions mostly overlap, especially for `duration_ms`, `loudness` and `energy`, which anticipates that classification will be difficult and errors are expected.
+
+
+
+
+
+---
+
+# Linear Discriminant Analysis (LDA) {#lda}
+
+## Model Fitting
+
+The LDA model is fitted with the numerical predictors from the preprocessed dataset. No additional scaling is applied because these variables were already min-max normalised during preprocessing.
+
+```{r lda-fit}
+lda_formula <- as.formula(
+  paste("track_popularity ~", paste(num_vars, collapse = " + "))
+)
+
+lda_model <- lda(lda_formula, data = df_train)
+
+lda_prior <- data.frame(
+  Class = names(lda_model$prior),
+  Prior = round(as.numeric(lda_model$prior), 4),
+  stringsAsFactors = FALSE
+)
+
+kable(lda_prior,
+      caption = "LDA prior probabilities estimated from the training set",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+
+```{r lda-trace}
+lda_trace <- data.frame(
+  Discriminant = paste0("LD", seq_along(lda_model$svd)),
+  Eigenvalue = round(lda_model$svd^2, 4),
+  Proportion = round((lda_model$svd^2) / sum(lda_model$svd^2), 4),
+  stringsAsFactors = FALSE
+)
+
+kable(lda_trace,
+      caption = "LDA discriminant functions and trace proportion",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+
+The full model object is omitted to avoid unnecessary console output; the relevant information is summarised through priors, group means, LD1 coefficients, trace proportion and test-set metrics.
+
+```{r lda-group-means}
+lda_means <- data.frame(
+  Class = rownames(lda_model$means),
+  lda_model$means,
+  row.names = NULL,
+  check.names = FALSE
+) %>%
+  mutate(across(where(is.numeric), ~ round(.x, 4)))
+
+kable(lda_means,
+      caption = "LDA group means by class",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position", "scale_down"), font_size = 8)
+```
+Because the response has only two classes, LDA produces a single discriminant axis, LD1, which explains 100% of the discriminant structure. The group means indicate that `instrumentalness`, `energy`, `duration_ms` and `loudness` contribute to the separation, although their differences remain moderate.
+
+
+
+## Discriminant Coefficients
+
+```{r lda-coefficients}
+coef_df <- data.frame(
+  Variable    = rownames(lda_model$scaling),
+  LD1_coef    = round(lda_model$scaling[, 1], 4),
+  Abs_LD1     = round(abs(lda_model$scaling[, 1]), 4)
+) %>% arrange(desc(Abs_LD1))
+
+rownames(coef_df) <- NULL
+
+kable(coef_df,
+      caption  = "LDA coefficients on LD1 (sorted by absolute value)",
+      booktabs = TRUE,
+      col.names = c("Variable", "LD1 coefficient", "Abs(LD1)")) %>%
+  kable_styling(latex_options = c("hold_position", "striped"), font_size = 10)
+```
+The largest absolute LD1 weight is assigned to `loudness` (9.0832), followed by `energy`, `speechiness`, `instrumentalness` and `duration_ms`. These variables drive most of the linear separation, while `valence`, `acousticness` and `tempo` have much smaller contributions.
+
+
+
+
+## LD1 Score Distribution
+
+```{r lda-histogram, fig.height=4}
+lda_train_pred <- predict(lda_model, df_train)
+
+lda_hist_df <- data.frame(
+  LD1   = lda_train_pred$x[, 1],
+  Class = df_train$track_popularity
+)
+
+ggplot(lda_hist_df, aes(x = LD1, fill = Class)) +
+  geom_histogram(bins = 40, alpha = 0.6, position = "identity") +
+  scale_fill_manual(values = c("Popular" = "#1DB954", "Non-popular" = "#E8404A")) +
+  labs(title = "Distribution of LD1 scores by class (training set)",
+       x = "LD1 score", y = "Count", fill = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+The LD1 histogram shows a visible shift between the two class centers, with Popular tracks more concentrated on negative LD1 values and Non-popular tracks slightly more on positive values. However, the two histograms overlap heavily, so LD1 does not provide a clean separation.
+
+
+
+## LD1 Separation Summary
+
+```{r lda-ld1-separation}
+ld1_group_summary <- lda_hist_df %>%
+  group_by(Class) %>%
+  summarise(
+    Count = n(),
+    Mean_LD1 = round(mean(LD1, na.rm = TRUE), 4),
+    SD_LD1 = round(sd(LD1, na.rm = TRUE), 4),
+    .groups = "drop"
+  )
+
+ld1_grand <- mean(lda_hist_df$LD1, na.rm = TRUE)
+ld1_n <- tapply(lda_hist_df$LD1, lda_hist_df$Class, length)
+ld1_means <- tapply(lda_hist_df$LD1, lda_hist_df$Class, mean, na.rm = TRUE)
+ld1_vars <- tapply(lda_hist_df$LD1, lda_hist_df$Class, var, na.rm = TRUE)
+ld1_vb <- sum(ld1_n * (ld1_means - ld1_grand)^2) / length(lda_hist_df$LD1)
+ld1_vw <- sum((ld1_n - 1) * ld1_vars) / (length(lda_hist_df$LD1) - length(ld1_n))
+
+ld1_separation_summary <- data.frame(
+  Statistic = c("Between variance", "Within variance", "Separation ratio"),
+  Value = round(c(ld1_vb, ld1_vw, ld1_vb / ld1_vw), 4),
+  stringsAsFactors = FALSE
+)
+
+kable(ld1_group_summary,
+      caption = "LD1 scores: mean and standard deviation by class",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+
+kable(ld1_separation_summary,
+      caption = "LD1 between/within separation summary",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+The LD1 class means differ in the expected direction (-0.2815 for Popular and 0.2116 for Non-popular), but the within-class standard deviations are much larger than the distance between means. The separation ratio of 0.0596 confirms that the discriminant axis captures only limited practical separation.
+
+
+
+## Partition Plot (top 2 discriminating variables)
+
+```{r lda-partimat, fig.height=4.5, fig.width=7}
+top2 <- coef_df$Variable[1:2]
+
+lda_sub <- lda(
+  as.formula(paste("track_popularity ~", paste(top2, collapse = " + "))),
+  data = df_train
+)
+
+partimat(
+  as.formula(paste("track_popularity ~", paste(top2, collapse = " + "))),
+  data   = df_train,
+  method = "lda",
+  main   = "LDA - linear decision boundary (top 2 variables)",
+  col.correct = "#1DB954",
+  col.wrong   = "#E8404A"
+)
+```
+The LDA partition plot shows a linear decision boundary based on the two strongest LD1 variables. The large overlap around the boundary and the apparent error rate close to 0.393 indicate that a simple linear frontier cannot separate Popular and Non-popular tracks cleanly.
+
+
+
+
+## Prediction and Performance
+
+```{r lda-predict}
+lda_pred <- predict(lda_model, df_test)
+lda_class <- lda_pred$class
+
+pretty_cm(df_test$track_popularity, lda_class,
+          caption = "LDA - Confusion matrix (test set)")
+```
+
+```{r lda-metrics}
+lda_metrics <- metrics_row("LDA", df_test$track_popularity, lda_class,
+                            positive = "Popular")
+
+kable(lda_metrics %>% select(-Model),
+      caption  = "LDA - Classification metrics (test set)",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+LDA obtains the highest Accuracy among all models (0.6296) and a strong Specificity (0.8053), meaning it is better at identifying Non-popular tracks. However, Recall for Popular tracks is low (0.3950), so many Popular songs are misclassified as Non-popular, which also limits the F1-score (0.4774).
+
+
+
+
+---
+
+# Quadratic Discriminant Analysis (QDA) {#qda}
+
+## Model Fitting
+
+QDA is fitted with the same numerical predictors used for LDA. If the full model fails because of covariance singularity, the code automatically keeps the most discriminating numerical variables.
+
+```{r qda-fit}
+# Attempt QDA with all numerical predictors; fall back to reduced set if singular.
+qda_vars <- num_vars
+
+qda_model <- tryCatch({
+  qda(as.formula(paste("track_popularity ~",
+                       paste(qda_vars, collapse = " + "))),
+      data = df_train)
+}, error = function(e) {
+  qda_vars <<- separation_df$Variable[1:6]
+  qda(as.formula(paste("track_popularity ~",
+                       paste(qda_vars, collapse = " + "))),
+      data = df_train)
+})
+
+qda_used_vars <- data.frame(
+  Variables_used = paste(qda_vars, collapse = ", "),
+  stringsAsFactors = FALSE
+)
+
+kable(qda_used_vars,
+      caption = "QDA variables used in the fitted model",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 9)
+```
+QDA uses the same numerical predictors as LDA, which makes the comparison direct. Unlike LDA, QDA allows each class to have its own covariance structure, so it can model more flexible class boundaries if the data supports them.
+
+
+The full QDA object is omitted because the relevant comparison is given by the selected variables, the partition plot and the test-set metrics.
+
+
+## Partition Plot (top 2 discriminating variables)
+
+```{r qda-partimat, fig.height=4.5, fig.width=7}
+partimat(
+  as.formula(paste("track_popularity ~", paste(top2, collapse = " + "))),
+  data   = df_train,
+  method = "qda",
+  main   = "QDA - quadratic decision boundary (top 2 variables)",
+  col.correct = "#1DB954",
+  col.wrong   = "#E8404A"
+)
+```
+The QDA partition plot introduces a more flexible, curved boundary than LDA. In this dataset, that flexibility does not remove the central overlap between classes, and the apparent error rate is slightly higher than in the LDA partition plot.
+
+
+
+
+## Prediction and Performance
+
+```{r qda-predict}
+qda_pred  <- predict(qda_model,
+                     df_test[, c("track_popularity", qda_vars)])
+qda_class <- qda_pred$class
+
+pretty_cm(df_test$track_popularity, qda_class,
+          caption = "QDA - Confusion matrix (test set)")
+```
+
+```{r qda-metrics}
+qda_metrics <- metrics_row("QDA", df_test$track_popularity, qda_class,
+                            positive = "Popular")
+
+kable(qda_metrics %>% select(-Model),
+      caption  = "QDA - Classification metrics (test set)",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+Compared with LDA, QDA lowers Accuracy from 0.6296 to 0.5991 but greatly improves Recall for Popular tracks from 0.3950 to 0.8043. This gain comes at the cost of much lower Specificity (0.4453), so QDA detects more Popular songs but confuses more Non-popular songs as Popular.
+
+
+
+
+---
+
+# Naive Bayes {#naive-bayes}
+
+## Standard Naive Bayes (Gaussian)
+
+The Gaussian Naive Bayes model is fitted with both numerical and categorical predictors from the preprocessed dataset.
+
+```{r nb-fit}
+nb_formula <- as.formula(
+  paste("track_popularity ~",
+        paste(c(num_vars, cat_vars), collapse = " + "))
+)
+
+nb_model <- naive_bayes(nb_formula, data = df_train)
+
+nb_prior <- df_train %>%
+  count(track_popularity) %>%
+  mutate(Prior = round(n / sum(n), 4)) %>%
+  rename(Class = track_popularity, Count = n)
+
+kable(nb_prior,
+      caption = "Naive Bayes prior probabilities estimated from the training set",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+
+The complete model object is omitted to avoid unnecessary output. The most discriminating numerical predictors and one categorical predictor are summarised as representative probability tables.
+
+
+### Selected Probability Tables
+
+```{r nb-tables}
+top_num_vars <- separation_df$Variable[1:4]
+
+nb_num_table <- do.call(
+  rbind,
+  lapply(top_num_vars, function(v) {
+    df_train %>%
+      group_by(track_popularity) %>%
+      summarise(
+        Mean = round(mean(.data[[v]], na.rm = TRUE), 4),
+        SD = round(sd(.data[[v]], na.rm = TRUE), 4),
+        .groups = "drop"
+      ) %>%
+      mutate(Variable = v) %>%
+      rename(Class = track_popularity) %>%
+      select(Variable, Class, Mean, SD)
+  })
+)
+
+kable(nb_num_table,
+      caption = "Gaussian parameters used by Naive Bayes for the top numerical predictors",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position", "striped"), font_size = 9)
+
+playlist_nb_table <- as.data.frame.matrix(
+  round(prop.table(table(df_train$playlist_genre, df_train$track_popularity), margin = 2), 4)
+)
+playlist_nb_table$playlist_genre <- rownames(playlist_nb_table)
+playlist_nb_table <- playlist_nb_table %>% dplyr::select(playlist_genre, everything())
+
+kable(playlist_nb_table,
+      caption = "Conditional probabilities used by Naive Bayes for playlist genre and track popularity",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position", "striped"), font_size = 9)
+```
+The Gaussian parameters again point to `instrumentalness`, `duration_ms`, `loudness` and `energy` as informative numerical predictors. The playlist genre probabilities also add useful categorical information: for example, `edm` is more frequent among Non-popular tracks, while `pop`, `latin` and `rock` have higher conditional probabilities among Popular tracks.
+
+
+
+### Density Plots for Top Numerical Predictors
+
+```{r nb-plots-num, fig.height=5.5, fig.width=8}
+nb_plot_vars <- separation_df$Variable[1:4]
+
+nb_density_df <- do.call(
+  rbind,
+  lapply(nb_plot_vars, function(v) {
+    data.frame(
+      Variable = v,
+      Value = df_train[[v]],
+      track_popularity = df_train$track_popularity,
+      stringsAsFactors = FALSE
+    )
+  })
+)
+nb_density_df$Variable <- factor(nb_density_df$Variable, levels = nb_plot_vars)
+
+ggplot(nb_density_df, aes(x = Value, fill = track_popularity)) +
+  geom_density(alpha = 0.45, na.rm = TRUE) +
+  facet_wrap(~ Variable, scales = "free", ncol = 2) +
+  scale_fill_manual(values = c("Popular" = "#1DB954", "Non-popular" = "#E8404A"),
+                    name = NULL) +
+  labs(x = NULL, y = "Density") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom",
+        strip.text = element_text(face = "bold", size = 9))
+```
+The class-conditional densities show the same pattern as the exploratory plots: some variables shift slightly by class, but the overlap remains high. This supports the idea that Gaussian Naive Bayes will be able to capture tendencies, but not perfectly separate the two popularity groups.
+
+
+
+
+
+### Prediction and Performance
+
+```{r nb-predict}
+nb_pred  <- predict(nb_model, df_test)
+nb_class <- nb_pred
+
+pretty_cm(df_test$track_popularity, nb_class,
+          caption = "Naive Bayes (Gaussian) - Confusion matrix (test set)")
+```
+
+```{r nb-metrics}
+nb_metrics <- metrics_row("Naive Bayes", df_test$track_popularity, nb_class,
+                           positive = "Popular")
+
+kable(nb_metrics %>% select(-Model),
+      caption  = "Naive Bayes (Gaussian) - Classification metrics (test set)",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+Gaussian Naive Bayes reaches Accuracy = 0.6082 and the best F1-score in the global comparison (0.6344). Its Recall is high (0.7936), meaning it detects many Popular tracks, but Specificity is moderate (0.4693), so it also produces many false positives for the Popular class.
+
+
+### Predicted Probabilities
+
+```{r nb-probs, fig.height=3.5}
+nb_probs <- predict(nb_model, df_test, type = "prob")
+
+prob_df <- data.frame(
+  prob_popular = nb_probs[, "Popular"],
+  actual       = df_test$track_popularity
+)
+
+ggplot(prob_df, aes(x = prob_popular, fill = actual)) +
+  geom_histogram(bins = 35, alpha = 0.65, position = "identity") +
+  scale_fill_manual(values = c("Popular" = "#1DB954", "Non-popular" = "#E8404A"),
+                    name = NULL) +
+  labs(title = "NB Gaussian - Distribution of predicted P(Popular)",
+       x = "P(Popular)", y = "Count") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+The predicted probability distribution is not cleanly split between the true classes. Many Non-popular tracks still receive medium or high probabilities of being Popular, which explains why the model improves Recall but loses Specificity.
+
+
+
+
+---
+
+## Naive Bayes with Kernel Density Estimation
+
+A second Naive Bayes model is fitted with `usekernel = TRUE`, following the course script. The report keeps the compact density plots and the final classification metrics.
+
+```{r nb-kernel-fit}
+nb_kernel <- naive_bayes(nb_formula, data = df_train, usekernel = TRUE)
+
+kable(nb_prior,
+      caption = "Naive Bayes Kernel prior probabilities estimated from the training set",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+
+The full kernel model object is omitted because it prints long technical density objects for every variable and class.
+
+
+### Density Plots for Top Numerical Predictors (Kernel)
+
+```{r nb-kernel-plots, fig.height=5.5, fig.width=8}
+# Kernel NB uses non-parametric density estimates internally. The following
+# faceted plot summarises the same class-conditional density idea compactly.
+ggplot(nb_density_df, aes(x = Value, fill = track_popularity)) +
+  geom_density(alpha = 0.45, adjust = 0.8, na.rm = TRUE) +
+  facet_wrap(~ Variable, scales = "free", ncol = 2) +
+  scale_fill_manual(values = c("Popular" = "#1DB954", "Non-popular" = "#E8404A"),
+                    name = NULL) +
+  labs(x = NULL, y = "Kernel density") +
+  theme_minimal(base_size = 9) +
+  theme(legend.position = "bottom",
+        strip.text = element_text(face = "bold", size = 9))
+```
+Kernel density estimation relaxes the Gaussian shape assumption, which can help when numerical variables are skewed or concentrated near zero, as happens with `instrumentalness`. However, the visual overlap between classes remains substantial.
+
+
+
+
+
+### Prediction and Performance
+
+```{r nb-kernel-predict}
+nbk_pred  <- predict(nb_kernel, df_test)
+nbk_class <- nbk_pred
+
+pretty_cm(df_test$track_popularity, nbk_class,
+          caption = "Naive Bayes (Kernel) - Confusion matrix (test set)")
+```
+
+```{r nb-kernel-metrics}
+nbk_metrics <- metrics_row("Naive Bayes (Kernel)", df_test$track_popularity,
+                            nbk_class, positive = "Popular")
+
+kable(nbk_metrics %>% select(-Model),
+      caption  = "Naive Bayes (Kernel) - Classification metrics (test set)",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position"), font_size = 10)
+```
+Kernel Naive Bayes increases Recall to 0.9039, but this comes with a very low Specificity of 0.1653 and a lower Accuracy of 0.4817. Therefore, it tends to classify too many tracks as Popular, worsening the balance compared with Gaussian Naive Bayes despite keeping a relatively high F1-score (0.5991).
+
+
+```{r nb-kernel-probs, fig.height=3.5}
+nbk_probs <- predict(nb_kernel, df_test, type = "prob")
+
+prob_k_df <- data.frame(
+  prob_popular = nbk_probs[, "Popular"],
+  actual       = df_test$track_popularity
+)
+
+ggplot(prob_k_df, aes(x = prob_popular, fill = actual)) +
+  geom_histogram(bins = 35, alpha = 0.65, position = "identity") +
+  scale_fill_manual(values = c("Popular" = "#1DB954", "Non-popular" = "#E8404A"),
+                    name = NULL) +
+  labs(title = "NB Kernel - Distribution of predicted P(Popular)",
+       x = "P(Popular)", y = "Count") +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom")
+```
+The kernel probability histogram is more concentrated toward high Popular probabilities for both true classes. This explains the very high Recall and the very low Specificity: the model detects most Popular tracks, but it also labels many Non-popular tracks as Popular.
+
+
+
+
+---
+
+# k-Nearest Neighbours with Gower Distance {#knn}
+
+## Setup
+
+The kNN models are fitted with `VIM::kNN()` and Gower distance, using both numerical and categorical predictors. The test labels are temporarily set to `NA`, following the course script, so that kNN imputes/classifies them from the training observations. Both unweighted and distance-weighted versions are evaluated.
+
+```{r knn-setup}
+all_vars  <- c("track_popularity", num_vars, cat_vars)
+train_idx <- 1:nrow(df_train)
+test_idx  <- (nrow(df_train) + 1):(nrow(df_train) + nrow(df_test))
+
+# Stack train and test into a single data frame; mark test target as NA
+df_knn_full <- bind_rows(df_train, df_test)
+df_knn_full$track_popularity[test_idx] <- NA
+df_knn_full$track_popularity <- factor(
+  df_knn_full$track_popularity,
+  levels = c("Popular", "Non-popular")
+)
+
+# Reference: true test labels
+true_labels <- df_test$track_popularity
+```
+
+## kNN - Multiple k Configurations
+
+```{r knn-k1}
+set.seed(42)
+knn1 <- kNN(df_knn_full, variable = "track_popularity", k = 1,
+            metric = "gower", imp_var = FALSE)
+knn1_class <- factor(knn1$track_popularity[test_idx],
+                     levels = c("Popular", "Non-popular"))
+
+pretty_cm(true_labels, knn1_class,
+          caption = "kNN (k=1, Gower) - Confusion matrix")
+knn1_metrics <- metrics_row("kNN k=1", true_labels, knn1_class,
+                             positive = "Popular")
+```
+
+```{r knn-k1-weighted}
+set.seed(42)
+knn1w <- kNN(df_knn_full, variable = "track_popularity", k = 1,
+             metric = "gower", weightDist = TRUE, imp_var = FALSE)
+knn1w_class <- factor(knn1w$track_popularity[test_idx],
+                      levels = c("Popular", "Non-popular"))
+
+pretty_cm(true_labels, knn1w_class,
+          caption = "kNN (k=1, Gower, weighted) - Confusion matrix")
+knn1w_metrics <- metrics_row("kNN k=1 (weighted)", true_labels, knn1w_class,
+                              positive = "Popular")
+```
+
+```{r knn-k3}
+set.seed(42)
+knn3 <- kNN(df_knn_full, variable = "track_popularity", k = 3,
+            metric = "gower", imp_var = FALSE)
+knn3_class <- factor(knn3$track_popularity[test_idx],
+                     levels = c("Popular", "Non-popular"))
+
+pretty_cm(true_labels, knn3_class,
+          caption = "kNN (k=3, Gower) - Confusion matrix")
+knn3_metrics <- metrics_row("kNN k=3", true_labels, knn3_class,
+                             positive = "Popular")
+```
+
+```{r knn-k3-weighted}
+set.seed(42)
+knn3w <- kNN(df_knn_full, variable = "track_popularity", k = 3,
+             metric = "gower", weightDist = TRUE, imp_var = FALSE)
+knn3w_class <- factor(knn3w$track_popularity[test_idx],
+                      levels = c("Popular", "Non-popular"))
+
+pretty_cm(true_labels, knn3w_class,
+          caption = "kNN (k=3, Gower, weighted) - Confusion matrix")
+knn3w_metrics <- metrics_row("kNN k=3 (weighted)", true_labels, knn3w_class,
+                              positive = "Popular")
+```
+
+```{r knn-k5}
+set.seed(42)
+knn5 <- kNN(df_knn_full, variable = "track_popularity", k = 5,
+            metric = "gower", imp_var = FALSE)
+knn5_class <- factor(knn5$track_popularity[test_idx],
+                     levels = c("Popular", "Non-popular"))
+
+pretty_cm(true_labels, knn5_class,
+          caption = "kNN (k=5, Gower) - Confusion matrix")
+knn5_metrics <- metrics_row("kNN k=5", true_labels, knn5_class,
+                             positive = "Popular")
+```
+
+```{r knn-k5-weighted}
+set.seed(42)
+knn5w <- kNN(df_knn_full, variable = "track_popularity", k = 5,
+             metric = "gower", weightDist = TRUE, imp_var = FALSE)
+knn5w_class <- factor(knn5w$track_popularity[test_idx],
+                      levels = c("Popular", "Non-popular"))
+
+pretty_cm(true_labels, knn5w_class,
+          caption = "kNN (k=5, Gower, weighted) - Confusion matrix")
+knn5w_metrics <- metrics_row("kNN k=5 (weighted)", true_labels, knn5w_class,
+                              positive = "Popular")
+```
+
+## kNN - Comparative Metrics Table
+
+```{r knn-comparison}
+knn_table <- bind_rows(
+  knn1_metrics, knn1w_metrics,
+  knn3_metrics, knn3w_metrics,
+  knn5_metrics, knn5w_metrics
+)
+
+kable(knn_table,
+      caption  = "kNN configurations - Comparison of classification metrics",
+      booktabs = TRUE) %>%
+  kable_styling(latex_options = c("hold_position", "striped"), font_size = 9) %>%
+  column_spec(1, bold = TRUE)
+```
+The kNN results improve slightly as k increases: Accuracy moves from 0.5442 for k=1 to 0.5579 for k=5, and F1 also rises from 0.4836 to 0.4948. The improvement is small, so increasing k only mildly reduces local noise. The weighted versions are identical to the unweighted ones, meaning distance weighting did not change the final neighbour votes in this test set.
+
+
+
+
+---
+
+# Global Model Comparison {#comparison}
+
+## Summary Table
+
+```{r global-comparison-table}
+all_metrics <- bind_rows(
+  lda_metrics,
+  qda_metrics,
+  nb_metrics,
+  nbk_metrics,
+  knn1_metrics,
+  knn1w_metrics,
+  knn3_metrics,
+  knn3w_metrics,
+  knn5_metrics,
+  knn5w_metrics
+)
+
+kable(all_metrics,
+      caption  = "All models - Classification metrics on the test set",
+      booktabs = TRUE,
+      longtable = TRUE) %>%
+  kable_styling(latex_options = c("hold_position", "striped", "repeat_header"),
+                font_size = 9) %>%
+  column_spec(1, bold = TRUE) %>%
+  row_spec(which.max(all_metrics$Accuracy),    bold = TRUE, color = "#1DB954") %>%
+  row_spec(which.max(all_metrics$F1),           bold = TRUE, color = "#1a7abf")
+```
+
+Overall, LDA obtains the best accuracy, while Gaussian Naive Bayes obtains the
+best F1-score. This means the best method depends on the evaluation priority:
+LDA is better if global correctness is prioritised, whereas Naive Bayes is more
+balanced for detecting the Popular class.
+
+*Note: the row highlighted in green has the highest Accuracy; the row in
+blue has the highest F1-score. A row may be highlighted twice if the same
+model leads on both metrics.*
+
+
+From a bias-variance perspective, LDA is the most stable and conservative option: it gives the best global correctness but under-detects Popular tracks. QDA and Naive Bayes are more flexible toward the Popular class, improving Recall and F1, but they sacrifice Specificity. The non-parametric kNN models do not outperform the parametric alternatives, suggesting that local neighbourhood structure is not strong enough to clearly separate the classes.
+
+
+
+## Visualisation - Accuracy and F1-Score by Model
+
+```{r comparison-plot, fig.height=4.5, fig.width=8}
+# Long format created with base R to avoid depending on tidyr.
+plot_df <- rbind(
+  data.frame(Model = all_metrics$Model, Metric = "Accuracy",
+             Value = all_metrics$Accuracy, stringsAsFactors = FALSE),
+  data.frame(Model = all_metrics$Model, Metric = "F1",
+             Value = all_metrics$F1, stringsAsFactors = FALSE)
+)
+
+ggplot(plot_df, aes(x = reorder(Model, Value), y = Value, fill = Metric)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6, alpha = 0.85) +
+  coord_flip() +
+  scale_fill_manual(values = c("Accuracy" = "#1DB954", "F1" = "#1a7abf")) +
+  labs(title  = "Classification performance - all models (test set)",
+       x = NULL, y = "Score", fill = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(legend.position = "bottom") +
+  ylim(0, 1)
+```
+The final comparison suggests that popularity is not easy to discriminate with the available audio and categorical variables. The best Accuracy is only 0.6296 and the best F1-score is 0.6344, while all models show a trade-off between detecting Popular tracks and correctly rejecting Non-popular ones.
+
+
+
+
+
+---
+
+*End of Section 17 - Discriminant Analysis & Non-Parametric Discrimination.*

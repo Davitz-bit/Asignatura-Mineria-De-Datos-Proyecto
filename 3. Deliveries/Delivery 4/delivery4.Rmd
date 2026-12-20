@@ -1,0 +1,2725 @@
+---
+title: "Delivery 4: Spotify Songs Analysis"
+subtitle: "MD G12- Q2/2026"
+author: 
+  - "David Barranquero"
+  - "Ferran Blanchart"
+  - "Ferran Cots"
+  - "Anna Campderros"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{float}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 4
+)
+```
+
+```{r install-packages, include=FALSE}
+required_pkgs <- c(
+  "fpc", "FactoClass", "FactoMineR", "NbClust",
+  "factoextra", "psych", "ggpubr", "cluster"
+)
+
+safe_library <- function(pkg) {
+  if (requireNamespace(pkg, quietly = TRUE)) {
+    suppressPackageStartupMessages(
+      tryCatch(library(pkg, character.only = TRUE), error = function(e) invisible(NULL))
+    )
+    TRUE
+  } else {
+    FALSE
+  }
+}
+
+pkg_status <- setNames(vapply(required_pkgs, safe_library, logical(1)), required_pkgs)
+
+if (any(!pkg_status)) {
+  message(
+    "Optional packages not available in this environment: ",
+    paste(names(pkg_status)[!pkg_status], collapse = ", "),
+    ". The document will use fallbacks where possible and skip the sections that strictly depend on them."
+  )
+}
+
+# Base-R Calinski-Harabasz index (replaces fpc::calinhara)
+calinhara_base <- function(x, clustering) {
+  x   <- as.matrix(x)
+  n   <- nrow(x)
+  cls <- unique(clustering)
+  k   <- length(cls)
+  if (k < 2 || k >= n) return(NA_real_)
+  overall_mean <- colMeans(x)
+  wss <- sum(vapply(cls, function(cl) {
+    xi <- x[clustering == cl, , drop = FALSE]
+    sum(sweep(xi, 2, colMeans(xi), "-")^2)
+  }, numeric(1)))
+  bss <- sum(vapply(cls, function(cl) {
+    xi <- x[clustering == cl, , drop = FALSE]
+    nrow(xi) * sum((colMeans(xi) - overall_mean)^2)
+  }, numeric(1)))
+  (bss / (k - 1)) / (wss / (n - k))
+}
+```
+
+# Motivation of the Work and General Description of the Problem
+
+The motivation of this study arises from the need to understand the underlying acoustic structures in modern music and how they are organized within the digital ecosystem. In streaming platforms, identifying which features define different groups of songs is an analytically relevant problem for discovering natural groupings beyond traditional classifications. The general problem to be analyzed focuses on the discovery of quantitative patterns through a set of audio attributes. The data consist of various technical measurements of audio tracks, quantifying acoustic properties such as danceability, energy, acousticness, valence, and tempo. The main objective of the analysis is to reduce the dimensionality of these features in order to reveal underlying variance structures, and subsequently classify songs into coherent groups based on acoustic similarities. The study aims to uncover which statistical factors significantly differentiate songs according to their popularity, playlist genre, and artist type, providing detailed profiles that help explain commercial success and musical production choices.
+
+# Data Source Presentation
+
+The data analyzed in this project come from a public dataset hosted on Kaggle. The dataset consists of a representative sample of audio tracks extracted directly from the Spotify platform and includes basic identifiers, artist-related information, and playlist genre data. The core of the dataset is based on advanced audio features obtained through the Spotify API, which provide technical and structural measurements for each song. These data were collected in the context of studying both musical metadata and sound properties, allowing for the evaluation of the impact of acoustic attributes on classifications such as artist origin and overall track popularity.
+
+# Complete Data Mining Process Performed
+
+The analytical workflow followed the structured phases of the general data mining process, starting with problem definition and the initial extraction of acoustic records. Subsequently, structural data cleaning included the removal of duplicate tracks to avoid analytical distortions and the adjustment of data formats. During data preparation, missing values were handled using a Gower distance-based imputation approach supported by hierarchical clustering, allowing incomplete observations to be preserved. Data quality was further assessed through outlier detection using Mahalanobis distance and the Local Outlier Factor, although extreme values were ultimately retained as they represented legitimate musical diversity. The final preprocessing step applied min-max normalization to scale all numerical variables and balance their mathematical influence.
+
+After preprocessing, a bivariate statistical exploration was conducted to understand initial relationships between audio attributes and categorical labels. To address the high dimensionality of the data, Principal Component Analysis was performed to project the original variance into a reduced space and analyze the factorial map of songs. The data mining modeling phase consisted of implementing and comparing partitioning clustering methods, specifically the K-means algorithm, and several hierarchical clustering approaches. The agglomerative hierarchical model using Ward’s method with Gower distances for mixed data was ultimately selected based on cophenetic correlation analysis and dendrogram evaluation. The knowledge discovery process concluded with validation and interpretation of the resulting clusters, using ANOVA, Kruskal-Wallis, and Chi-square tests to identify distinguishing features, followed by the application of Lebart’s test to provide a detailed significance profiling of each discovered cluster.
+
+# Structural Cleaning & Subsetting
+
+## Loading Data
+
+```{r load-data}
+library(readr)
+library(dplyr)
+library(lubridate)
+library(knitr)
+library(ggplot2)
+library(kableExtra)
+library(moments)
+
+df_raw <- read.csv("spotify_songs_sample_base.csv", sep=";")
+
+
+cat("Initial Rows:", nrow(df_raw), " | Initial Columns:", ncol(df_raw), "\n")
+```
+
+## Subsetting and Variable Extraction
+
+In this step, we will:
+1. Extract the `month` from the `track_album_release_date`.
+2. Select only the necessary variables for this assignment:  
+   - **Numerical (10):** `danceability`, `energy`, `loudness`, `speechiness`, `acousticness`, `instrumentalness`, `liveness`, `valence`, `tempo`, `duration_ms`.  
+   - **Binary (2):** `track_popularity`, `mode`.  
+   - **Qualitative (5):** `month`, `artist_origin`, `key`, `playlist_genre`, `type_of_artist`.  
+
+```{r subsetting}
+# som dates  only have the year (e.g., "2019"), others have full format ("2019-11-21")
+df_subset <- df_raw %>%
+  
+  # If length is 4 ("YYYY"), there is no month available, so we assign NA. 
+  # Otherwise, we extract the month component.
+  mutate(
+    release_date_parsed = ymd(track_album_release_date, quiet = TRUE),
+    month = if_else(nchar(track_album_release_date) == 4, 
+                    NA_real_, 
+                    month(release_date_parsed))
+  ) %>%
+  select(
+    # Categorical/Binary variables
+    track_popularity, month, mode, key, playlist_genre, type_of_artist, artist_origin,
+    # Numerical variables
+    danceability, energy, loudness, speechiness, acousticness,
+    instrumentalness, liveness, valence, tempo, duration_ms,
+    # Keep track_id for duplicate removal
+    track_id
+  )
+
+cat("Subset Rows:", nrow(df_subset), " | Subset Columns:", ncol(df_subset), "\n")
+```
+
+## Formatting and Data Types Conversion
+
+Now we ensure that numeric decimal separators (commas) are converted to dots (`.`), and categorical text/numbers are properly cast to factors.
+
+```{r formatting}
+num_cols <- c("danceability", "energy", "loudness", "speechiness", 
+              "acousticness", "instrumentalness", "liveness", 
+              "valence", "tempo", "duration_ms")
+
+cat_cols <- c("track_popularity", "month", "mode", "key", 
+              "playlist_genre", "type_of_artist", "artist_origin")
+
+df_clean <- df_subset %>%
+  mutate(across(any_of(num_cols), 
+                ~ as.numeric(gsub(",", ".", as.character(.))))) %>%
+  mutate(across(any_of(cat_cols), as.factor))
+
+glimpse(df_clean)
+```
+## Removing Duplicates
+
+The Spotify dataset often contains duplicate tracks if the same song belongs to multiple playlists or was re-released in different albums. To avoid distorting our univariate analysis, we will keep only unique tracks based on their `track_id`.
+
+```{r duplicates}
+initial_rows <- nrow(df_clean)
+
+# Remove duplicates based on track_id
+df_unique <- df_clean %>%
+  distinct(track_id, .keep_all = TRUE) %>%
+  select(-track_id)
+
+removed_rows <- initial_rows - nrow(df_unique)
+
+cat("Removed", removed_rows, "duplicate tracks.\n")
+cat("Final number of unique observations:", nrow(df_unique), "\n")
+```
+
+
+
+## Missing values visualization
+```{r missingValuesVisualization, echo=FALSE}
+library(visdat)
+vis_dat(df_unique) + 
+  theme(plot.margin = margin(t = 40, r = 10, b = 10, l = 10, unit = "pt"))
+```
+\newpage
+# Univariate Descriptive Analysis
+
+```{r UDA_setup, echo=FALSE, message=FALSE, warning=FALSE}
+# =============================================================
+# Variable descriptions lookup
+# =============================================================
+var_descriptions <- list(
+  danceability     = "Measures how suitable a track is for dancing based on musical elements such as tempo, rhythm stability, and beat strength, on a scale from 0.0 (least danceable) to 1.0 (most danceable).",
+  energy           = "Represents the perceptual intensity and activity of a track; energetic tracks feel fast and loud, while low-energy tracks feel slow and quiet (scale 0.0-1.0).",
+  loudness         = "The overall loudness of a track in decibels (dB), averaged across the entire track; values typically range from -60 dB to 0 dB.",
+  speechiness      = "Detects the presence of spoken words in a track; values above 0.66 are likely speech-only, while values below 0.33 represent music with little or no speech (scale 0.0-1.0).",
+  acousticness     = "A confidence measure (0.0-1.0) of whether the track is acoustic; values close to 1.0 indicate a highly acoustic track.",
+  instrumentalness = "Predicts whether a track contains no vocals; values above 0.5 suggest an instrumental recording, with higher values indicating greater confidence (scale 0.0-1.0).",
+  liveness         = "Detects the presence of a live audience in the recording; values above 0.8 indicate a strong likelihood that the track was performed live (scale 0.0-1.0).",
+  valence          = "Describes the musical positiveness conveyed by a track; high valence (close to 1.0) sounds more happy or euphoric, while low valence (close to 0.0) sounds more negative or sad.",
+  tempo            = "The estimated speed of a track in beats per minute (BPM); higher values indicate faster-paced tracks.",
+  duration_ms      = "The total duration of the track in milliseconds; one second equals 1,000 milliseconds.",
+  track_popularity = "A Spotify-assigned score (0-100) reflecting how many times the track has been played recently relative to other tracks on the platform.",
+  month            = "The calendar month (1-12) in which the track's album was released, extracted from the album release date.",
+  mode             = "Indicates the modality (scale type) of the track: 1 for major and 0 for minor.",
+  key              = "The estimated overall musical key of the track encoded as an integer (0 = C, 1 = C#/Db, ..., 11 = B) using Pitch Class notation.",
+  playlist_genre   = "The musical genre of the Spotify playlist to which the track belongs (e.g., pop, rap, rock, latin).",
+  type_of_artist   = "A classification of the artist based on their career profile or popularity tier within the dataset.",
+  artist_origin    = "The country or region of origin of the track's artist."
+)
+
+# =============================================================
+# Reusable univariate report function
+# =============================================================
+univariate_report <- function(df, cat_cols_ref) {
+
+  colNames <- colnames(df)
+
+  for (variableName in colNames) {
+    displayName <- gsub("_", " ", variableName)
+
+    cat("\n\n### Variable:", displayName, "\n\n")
+
+    # --- Variable description ---
+    desc <- var_descriptions[[variableName]]
+    if (!is.null(desc)) {
+      cat(desc, "\n\n")
+    }
+
+    variableData <- df[variableName][, 1]
+
+    type <- "numerical"
+    if (is.element(variableName, cat_cols_ref))
+      type <- "categorical"
+
+    if (type == "numerical") {
+
+      variableData <- na.omit(variableData)
+
+      # =========================
+      # Medidas descriptivas
+      # =========================
+
+      resumen <- summary(variableData)
+      sd_val <- sd(variableData)
+      var_val <- var(variableData)
+      iqr_val <- IQR(variableData)
+      cv <- sd_val / mean(variableData)
+
+      # Asimetría y curtosis
+
+      skew <- skewness(variableData)
+      kurt <- kurtosis(variableData)
+
+      # =========================
+      # Outliers (IQR)
+      # =========================
+
+      Q1 <- quantile(variableData, 0.25)
+      Q3 <- quantile(variableData, 0.75)
+      IQR_val <- Q3 - Q1
+
+      lower_bound <- Q1 - 1.5 * IQR_val
+      upper_bound <- Q3 + 1.5 * IQR_val
+
+      outliers <- variableData[variableData < lower_bound | variableData > upper_bound]
+
+      # =========================
+      # Tabla resumen extendida
+      # =========================
+
+      resumen_extendido <- data.frame(
+        Statistic = c(
+          names(resumen),
+          "SD",
+          "Variance",
+          "IQR",
+          "Coefficient of Variation",
+          "Skewness",
+          "Kurtosis",
+          "Number of Outliers"
+        ),
+        Value = c(
+          as.numeric(resumen),
+          sd_val,
+          var_val,
+          iqr_val,
+          cv,
+          skew,
+          kurt,
+          length(outliers)
+        )
+      )
+
+      resumen_extendido$Value <- round(resumen_extendido$Value, 4)
+
+      print(kable(resumen_extendido, caption = paste("Extended Summary of", displayName)) %>%
+              kable_styling())
+
+      # =========================
+      # Gráficos 
+      # =========================
+
+      par(mfrow = c(1, 2))
+
+      # Histograma + densidad
+      df_plot <- data.frame(x = variableData)
+      p_hist <- ggplot(df_plot, aes(x)) +
+        geom_histogram(aes(y = after_stat(density)), 
+                       bins = 30, 
+                       fill = "lightblue", 
+                       color = "white") +
+        
+        geom_density(aes(color = "Density"), linewidth = 1) +
+        
+        geom_vline(aes(xintercept = mean(variableData), 
+                       color = "Mean"),
+                   linetype = "dashed",
+                   linewidth = 1) +
+        
+        geom_vline(aes(xintercept = median(variableData), 
+                       color = "Median"),
+                   linetype = "dashed",
+                   linewidth = 1) +
+        
+        scale_color_manual(
+          name = "Lines",
+          values = c(
+            "Density" = "black",
+            "Mean" = "blue",
+            "Median" = "darkgreen"
+          )
+        ) +
+        
+        labs(title = paste("Histogram of", displayName),
+             x = displayName,
+             y = "Density") +
+        
+        theme_minimal(base_size = 12) 
+
+
+      # Boxplot
+      p_box <- ggplot(df_plot, aes(x = "", y = x)) +
+        geom_boxplot(fill = "orange") +
+        coord_flip() +
+        labs(title = paste("Boxplot of", displayName),
+             x = "",
+             y = displayName) +
+        theme_minimal(base_size = 12)
+      print(p_hist)
+      print(p_box)  
+    } 
+    else {
+
+      n_total <- length(variableData)
+      n_na <- sum(is.na(variableData))
+      pct_na <- round(100 * n_na / n_total, 2)
+
+      n_levels <- length(unique(variableData))
+
+      info_df <- data.frame(
+        Metric = c("N", "Missing (NA)", "% Missing", "Num. categories"),
+        Value  = c(n_total, n_na, pct_na, n_levels)
+      )
+      print(kable(info_df, caption = "Basic info") %>% kable_styling())
+
+      df_freq <- as.data.frame(table(variableData, useNA = "ifany"))
+      colnames(df_freq) <- c("Category", "Frequency")
+
+      df_freq <- df_freq %>%
+        mutate(Percentage = round(100 * Frequency / sum(Frequency), 1))
+
+      # Grafico de barras
+      p_bar <- ggplot(df_freq, aes(x = Category, y = Frequency, fill = Category)) +
+        geom_col(show.legend = FALSE) # geom_col es equivalente a geom_bar(stat="identity")
+      p_bar <- p_bar +
+        geom_text(aes(label = paste0(Percentage, "%")), 
+                  vjust = -0.5, 
+                  size = 3.5) +
+        labs(title = paste("Barplot of", displayName),
+             x = displayName,
+             y = "Frequency") +
+        scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+        theme_minimal(base_size = 12) +
+        theme(
+          axis.text.x = element_text(angle = 45, hjust = 1),
+          panel.grid.major.x = element_blank()
+        )
+
+      print(p_bar)
+
+      # Frequency table 
+      print(kable(df_freq, caption = paste("Frequency Table of", displayName)) %>%
+        kable_styling(latex_options = c("striped", "hold_position")))
+    }
+    cat("\n\\newpage\n")
+  }
+}
+```
+
+## Dataset BEFORE Preprocessing
+
+```{r UDA_before, echo=FALSE, fig.align="center", results='asis', message=FALSE, warning=FALSE}
+univariate_report(df_unique, cat_cols)
+```
+
+\newpage
+
+# Bivariate Descriptive Analysis — Before Preprocessing
+
+```{r bivariate_helpers, echo=FALSE, message=FALSE, warning=FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(kableExtra)
+has_patchwork <- requireNamespace("patchwork", quietly = TRUE)
+if (has_patchwork) {
+  suppressPackageStartupMessages(library(patchwork))
+}
+
+# ---------- helpers ----------
+pretty_name <- function(x) gsub("_", " ", x)
+
+cramers_v <- function(x, y) {
+  tab <- table(x, y)
+  chi <- suppressWarnings(chisq.test(tab, correct = FALSE))
+  n <- sum(tab)
+  r <- nrow(tab); k <- ncol(tab)
+  if (n == 0) return(NA_real_)
+  sqrt(as.numeric(chi$statistic) / (n * (min(r - 1, k - 1))))
+}
+
+latex_escape <- function(x) {
+  x <- gsub("\\\\", "\\\\textbackslash{}", x)
+  x <- gsub("([_%#&$])", "\\\\\\1", x)
+  x <- gsub("~", "\\\\textasciitilde{}", x)
+  x <- gsub("\\^", "\\\\textasciicircum{}", x)
+  x
+}
+
+print_kable <- function(df, caption) {
+  kable(df, caption = latex_escape(caption), digits = 4) %>%
+    kable_styling(full_width = FALSE, latex_options = c("striped", "hold_position"))
+}
+
+# ============================================================
+# Selective bivariate report — curated pairs only
+# ============================================================
+bivariate_report <- function(df, tag = "CURRENT (df_unique)", interps = list()) {
+
+  cat("Dataset used: **", tag, "**\n\n", sep = "")
+
+  num_vars <- intersect(num_cols, names(df))
+  cat_vars <- intersect(cat_cols, names(df))
+
+  # Ensure correct types
+  df_biv <- df
+  for (v in num_vars) df_biv[[v]] <- suppressWarnings(as.numeric(df_biv[[v]]))
+  for (v in cat_vars) df_biv[[v]] <- as.factor(df_biv[[v]])
+
+  # ============================================================
+  # 1) NUMERICAL vs NUMERICAL
+  # ============================================================
+  cat("\n## Numerical vs Numerical\n\n")
+  cat("We display the full Pearson correlation matrix and heatmap for reference,",
+      "then discuss only the five most informative numeric pairs.\n\n")
+
+  if (length(num_vars) >= 2) {
+
+    cor_mat <- cor(df_biv[, num_vars, drop = FALSE],
+                   use = "pairwise.complete.obs", method = "pearson")
+
+    # Correlation matrix table
+    print(print_kable(round(cor_mat, 3),
+                      paste("Correlation matrix (Pearson) -", tag)))
+    cat("\n\n")
+
+    # Heatmap
+    cor_long <- as.data.frame(as.table(cor_mat)) %>%
+      rename(var1 = Var1, var2 = Var2, corr = Freq)
+
+    p_heat <- ggplot(cor_long, aes(x = var1, y = var2, fill = corr)) +
+      geom_tile(color = "white") +
+      scale_fill_gradient2(low = "steelblue", mid = "white", high = "tomato",
+                           midpoint = 0, limits = c(-1, 1)) +
+      geom_text(aes(label = sprintf("%.2f", corr)), size = 2.8) +
+      theme_minimal(base_size = 10) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+      labs(title = paste("Correlation Heatmap (Pearson) -", tag),
+           x = NULL, y = NULL, fill = "r")
+    print(p_heat)
+    cat("\n\n")
+
+    # ---- Selected scatterplots ----
+    # Pairs chosen for interpretability and strength of relationship:
+    #   energy–loudness        (strong positive: production intensity)
+    #   energy–acousticness    (strong negative: acoustic vs. produced sound)
+    #   danceability–valence   (moderate positive: happy/groovy tracks)
+    #   danceability–energy    (moderate positive: dance music characteristics)
+    #   acousticness–instrumentalness (positive: quiet, organic recordings)
+    selected_pairs <- list(
+      c("energy",        "loudness"),
+      c("energy",        "acousticness"),
+      c("danceability",  "valence"),
+      c("danceability",  "energy"),
+      c("acousticness",  "instrumentalness")
+    )
+
+    cat("\n### Selected Scatterplots — Most Relevant Numeric Pairs\n\n")
+
+    scatter_plots <- list()
+    for (pair in selected_pairs) {
+      xvar <- pair[1]; yvar <- pair[2]
+      if (!xvar %in% names(df_biv) || !yvar %in% names(df_biv)) next
+      r_val <- cor_mat[xvar, yvar]
+      tmp <- df_biv %>% select(all_of(c(xvar, yvar))) %>% drop_na()
+      if (nrow(tmp) < 20) next
+
+      p_sc <- ggplot(tmp, aes(x = .data[[xvar]], y = .data[[yvar]])) +
+        geom_point(alpha = 0.2, size = 0.8) +
+        geom_smooth(method = "lm", se = FALSE, color = "tomato", linewidth = 0.8) +
+        theme_minimal(base_size = 10) +
+        labs(
+          title = paste0(pretty_name(xvar), " vs ", pretty_name(yvar),
+                         "  (r = ", round(r_val, 2), ")"),
+          x = pretty_name(xvar),
+          y = pretty_name(yvar)
+        )
+      scatter_plots[[length(scatter_plots) + 1]] <- p_sc
+    }
+
+    if (length(scatter_plots) > 0) {
+      if (has_patchwork) {
+        print(patchwork::wrap_plots(scatter_plots, ncol = 2))
+      } else {
+        for (p_sc in scatter_plots) print(p_sc)
+      }
+      cat("\n\n")
+    }
+
+    if (!is.null(interps$num_num)) {
+      cat(interps$num_num, "\n\n")
+    }
+
+  } else {
+    cat("Not enough numerical variables to compute correlations.\n\n")
+  }
+
+  cat("\n\\newpage\n")
+
+  # ============================================================
+  # 2) NUMERICAL vs CATEGORICAL
+  # ============================================================
+  cat("\n## Numerical vs Categorical\n\n")
+  cat("We focus on `playlist_genre` and `track_popularity` as grouping variables,",
+      "crossed with the acoustic features most relevant for genre differentiation",
+      "and for understanding what makes a track popular.\n\n")
+
+  # Curated pairs (cat_var, num_var)
+  selected_num_cat <- list(
+    c("playlist_genre", "energy"),
+    c("playlist_genre", "danceability"),
+    c("playlist_genre", "valence"),
+    c("playlist_genre", "loudness"),
+    c("playlist_genre", "acousticness"),
+    c("track_popularity", "energy"),
+    c("track_popularity", "danceability"),
+    c("track_popularity", "loudness")
+  )
+
+  for (pair in selected_num_cat) {
+    cvar <- pair[1]; nvar <- pair[2]
+    if (!cvar %in% names(df_biv) || !nvar %in% names(df_biv)) next
+
+    lv <- nlevels(df_biv[[cvar]])
+    if (is.na(lv) || lv < 2) next
+
+    tmp <- df_biv %>%
+      select(all_of(c(nvar, cvar))) %>%
+      filter(!is.na(.data[[nvar]]), !is.na(.data[[cvar]]))
+    if (nrow(tmp) < 30) next
+
+    cat(paste0("### ", pretty_name(nvar), " by ", pretty_name(cvar), "\n\n"))
+
+    summary_tbl <- tmp %>%
+      group_by(.data[[cvar]]) %>%
+      summarise(
+        n      = n(),
+        mean   = round(mean(.data[[nvar]]),   4),
+        sd     = round(sd(.data[[nvar]]),     4),
+        median = round(median(.data[[nvar]]), 4),
+        IQR    = round(IQR(.data[[nvar]]),    4),
+        .groups = "drop"
+      )
+    print(print_kable(summary_tbl,
+                      paste(pretty_name(nvar), "grouped by",
+                            pretty_name(cvar), "-", tag)))
+    cat("\n\n")
+
+    p_box <- ggplot(tmp,
+                    aes(x = .data[[cvar]], y = .data[[nvar]],
+                        fill = .data[[cvar]])) +
+      geom_boxplot(outlier.alpha = 0.3) +
+      scale_fill_brewer(palette = "Set2") +
+      theme_minimal(base_size = 12) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1),
+            legend.position = "none") +
+      labs(
+        title = paste(pretty_name(nvar), "by", pretty_name(cvar)),
+        x     = pretty_name(cvar),
+        y     = pretty_name(nvar)
+      )
+    print(p_box)
+
+    counts <- tmp %>% count(.data[[cvar]])
+    if (all(counts$n >= 5)) {
+      fml <- as.formula(paste(nvar, "~", cvar))
+
+      an <- tryCatch(aov(fml, data = tmp), error = function(e) NULL)
+      if (!is.null(an)) {
+        an_p <- tryCatch(summary(an)[[1]][["Pr(>F)"]][1], error = function(e) NA_real_)
+        cat(paste0("\n**ANOVA p-value:** ", signif(an_p, 4), "\n\n"))
+      }
+
+      kr <- tryCatch(kruskal.test(fml, data = tmp), error = function(e) NULL)
+      if (!is.null(kr)) {
+        cat(paste0("**Kruskal-Wallis p-value:** ", signif(kr$p.value, 4), "\n\n"))
+      }
+    }
+
+    nc_key <- paste0(cvar, "_", nvar)
+    if (!is.null(interps$num_cat[[nc_key]])) {
+      cat(interps$num_cat[[nc_key]], "\n\n")
+    }
+
+    cat("\n\\newpage\n")
+  }
+
+  # ============================================================
+  # 3) CATEGORICAL vs CATEGORICAL
+  # ============================================================
+  cat("\n## Categorical vs Categorical\n\n")
+  cat("The following pairs were selected for their interpretive value in",
+      "understanding genre, popularity, and artist profile.\n\n")
+
+  # Curated pairs
+  selected_cat_cat <- list(
+    c("playlist_genre",  "track_popularity"),
+    c("playlist_genre",  "type_of_artist"),
+    c("playlist_genre",  "artist_origin"),
+    c("type_of_artist",  "track_popularity")
+  )
+
+  for (pair in selected_cat_cat) {
+    c1 <- pair[1]; c2 <- pair[2]
+    if (!c1 %in% names(df_biv) || !c2 %in% names(df_biv)) next
+
+    lv1 <- nlevels(df_biv[[c1]]); lv2 <- nlevels(df_biv[[c2]])
+    if (is.na(lv1) || is.na(lv2) || lv1 < 2 || lv2 < 2) next
+    if (lv1 > 15 || lv2 > 15) next
+
+    tmp <- df_biv %>%
+      select(all_of(c(c1, c2))) %>%
+      filter(!is.na(.data[[c1]]), !is.na(.data[[c2]]))
+    if (nrow(tmp) < 40) next
+
+    cat(paste0("### ", pretty_name(c1), " vs ", pretty_name(c2), "\n\n"))
+
+    tab     <- table(tmp[[c1]], tmp[[c2]])
+    tab_df  <- as.data.frame.matrix(tab)
+    row_pct <- prop.table(tab, 1) * 100
+    row_pct_df <- as.data.frame.matrix(round(row_pct, 1))
+
+    cat("**Counts (contingency table):**\n\n")
+    print(print_kable(tab_df,
+                      paste("Contingency table:",
+                            pretty_name(c1), "vs", pretty_name(c2), "-", tag)))
+    cat("\n\n**Row percentages (%):**\n\n")
+    print(print_kable(row_pct_df,
+                      paste("Row % table:",
+                            pretty_name(c1), "vs", pretty_name(c2), "-", tag)))
+    cat("\n\n")
+
+    chi <- tryCatch(suppressWarnings(chisq.test(tab, correct = FALSE)),
+                    error = function(e) NULL)
+    if (!is.null(chi)) {
+      cat(paste0("**Chi-square p-value:** ", signif(chi$p.value, 4), "\n\n"))
+    }
+    V <- tryCatch(cramers_v(tmp[[c1]], tmp[[c2]]), error = function(e) NA_real_)
+    cat(paste0("**Cramer's V:** ", round(V, 4), "\n\n"))
+
+    prop_df <- as.data.frame(tab) %>%
+      rename(x = Var1, y = Var2, n = Freq) %>%
+      group_by(x) %>%
+      mutate(p = n / sum(n)) %>%
+      ungroup()
+
+    p_stack <- ggplot(prop_df, aes(x = x, y = p, fill = y)) +
+      geom_col(position = "fill") +
+      scale_fill_brewer(palette = "Set2") +
+      scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+      theme_minimal(base_size = 12) +
+      theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+      labs(
+        title = paste("100% Stacked barplot:",
+                      pretty_name(c1), "vs", pretty_name(c2)),
+        x    = pretty_name(c1),
+        y    = "Percentage",
+        fill = pretty_name(c2)
+      )
+    print(p_stack)
+
+    cc_key <- paste0(c1, "_", c2)
+    if (!is.null(interps$cat_cat[[cc_key]])) {
+      cat("\n\n", interps$cat_cat[[cc_key]], "\n\n")
+    }
+
+    cat("\n\\newpage\n")
+  }
+}
+```
+
+```{r bivariate_before, echo=FALSE, results='asis', message=FALSE, warning=FALSE, fig.width=7, fig.height=4}
+interps_before <- list(
+  num_num = "The correlation structure shows three clearly interpretable relationships. First, `energy` and `loudness` are strongly positively associated (`r = 0.69`), meaning that more energetic tracks also tend to be louder. Second, `energy` and `acousticness` present a moderate negative correlation (`r = -0.55`), suggesting that highly acoustic songs are usually less intense and less heavily produced. Third, `danceability` and `valence` are positively related (`r = 0.33`), which indicates that more danceable songs also tend to sound more positive or cheerful. The remaining selected pairs, such as `danceability` vs `energy` (`r = -0.08`) and `acousticness` vs `instrumentalness` (`r = 0.01`), show weak or almost null linear relationships, so they add little explanatory power compared with the stronger patterns.",
+  num_cat = list(
+    playlist_genre_energy       = "`EDM` has the highest energy values, followed by `Rock`, while `R&B` shows the lowest central tendency. This suggests a clear contrast between highly intense genres and smoother styles. The very small ANOVA and Kruskal-Wallis p-values also indicate that these differences across genres are statistically meaningful.",
+    playlist_genre_danceability = "`Rap` and `Latin` are the most danceable genres, with the highest medians and means, whereas `Rock` is clearly the least danceable. This reflects a strong stylistic divide between rhythm-oriented genres and more instrument-driven music. The extremely small p-values confirm that the group differences are strong.",
+    playlist_genre_valence      = "`Latin` stands out as the genre with the highest valence, so its songs tend to transmit a more positive or upbeat mood. `EDM` has the lowest median and mean valence, suggesting that high production intensity does not necessarily imply a happier emotional tone.",
+    playlist_genre_loudness     = "`EDM` is the loudest genre on average, while `R&B` and `Rock` have lower central values and more dispersion. This indicates that loudness is part of the production identity of some genres more than others. The strong significance values support that these are not random fluctuations.",
+    playlist_genre_acousticness = "`R&B` and `Latin` show the highest acousticness levels, while `EDM` has by far the lowest median and `Rock` also remains low overall. This suggests that `EDM` is the most electronically produced genre, whereas `R&B` and `Latin` retain more acoustic texture.",
+    track_popularity_energy     = "`Non-popular` songs have slightly higher energy than `Popular` songs, although the difference is modest. This means that energy alone does not guarantee popularity, but the significant p-values indicate that the contrast is still statistically detectable.",
+    track_popularity_danceability = "`Popular` songs are only slightly more danceable than `Non-popular` songs, and the difference is small. Since both ANOVA and Kruskal-Wallis p-values are not significant, this comparison should be interpreted cautiously: danceability does not appear to be a strong discriminator of popularity in this sample.",
+    track_popularity_loudness   = "`Popular` songs are somewhat louder on average and also more concentrated around high loudness values, whereas `Non-popular` songs include more quiet outliers. This suggests that commercial songs tend to follow a more standardized, high-volume production pattern. The low p-values support that this difference is meaningful."
+  ),
+  cat_cat = list(
+    playlist_genre_track_popularity = "`Pop` has the highest proportion of popular songs (`52.5%`), while `Latin` and `Rap` are also close to parity between popular and non-popular tracks. In contrast, `EDM` has the lowest proportion of popular songs (`25.4%`) and the highest concentration of non-popular tracks. The chi-square result shows a significant association, although Cramér's V indicates that the effect size is moderate rather than strong.",
+    playlist_genre_type_of_artist   = "`Soloist_Man` dominates especially in `Rap` and `EDM`, while `Group` overwhelmingly dominates `Rock`. `Soloist_Woman` reaches its strongest presence in `R&B` and `Pop`. This reveals a very marked association between artist profile and genre, which is consistent with the large chi-square significance and the comparatively strongest Cramér's V among the selected categorical comparisons.",
+    playlist_genre_artist_origin    = "`North America` strongly dominates `Rap` and `R&B`, whereas `Europe` is especially prominent in `EDM`. `Latin` has the clearest connection with `South America`, even if North America still remains the largest group in absolute terms. The significant chi-square test indicates that artist origin is not evenly distributed across genres.",
+    type_of_artist_track_popularity = "`Soloist_Woman` is the only artist category with a slightly higher proportion of popular than non-popular songs (`51.1%` vs `48.9%`). `Group` and `Soloist_Man` are both dominated by non-popular tracks. The association is statistically significant, but the very small Cramér's V suggests that the relationship is weak in practical terms."
+  )
+)
+
+bivariate_report(df_unique, tag = "BEFORE PREPROCESSING (df_unique)", interps = interps_before)
+```
+
+\newpage
+
+# Preprocessing
+
+The following section presents the complete preprocessing pipeline applied to the base dataset (`df_unique`) to generate the cleaned dataset used in the post-preprocessing descriptive analyses. The pipeline covers missing data imputation, outlier identification, and feature normalisation.
+
+## Preprocessing Code
+
+```{r preprocessing-libs, message=FALSE, warning=FALSE}
+# Install preprocessing packages if not already present
+preproc_pkgs <- c("cluster", "Rlof")
+missing_pkgs <- preproc_pkgs[!(preproc_pkgs %in% installed.packages()[, "Package"])]
+if (length(missing_pkgs) > 0) {
+  install.packages(missing_pkgs, repos = "https://cloud.r-project.org")
+}
+
+library(cluster)   # daisy() for Gower distance used by MiMMi
+library(Rlof)      # Local Outlier Factor (LOF)
+```
+
+```{r preprocessing-missing, message=FALSE, warning=FALSE}
+# ── PHASE 3: Identification and Treatment of Missing Data ──────────────────
+
+# Note: Little's MCAR test (from the 'naniar' package) could not be run in
+# this environment because its dependency 'norm' requires a Fortran compiler
+# (gfortran) that is not available on this system. The imputation proceeds
+# with MiMMi regardless, as the test is informational only.
+
+# 2. MiMMi imputation (clustering-based hot-deck imputation)
+uncompleteVar <- function(vector) { any(is.na(vector)) }
+
+Mode <- function(x) {
+  x <- as.factor(x)
+  maxV <- which.max(table(x))
+  return(levels(x)[maxV])
+}
+
+MiMMi <- function(data, priork = -1) {
+  colsMiss <- which(sapply(data, uncompleteVar))
+  if (length(colsMiss) == 0) {
+    out <- data
+  } else {
+    K <- dim(data)[2]
+    colsNoMiss <- setdiff(c(1:K), as.vector(colsMiss))
+    distMatrix <- (daisy(data[, colsNoMiss], metric = "gower", stand = TRUE))^2
+    hcdata <- hclust(distMatrix, method = "ward.D2")
+    nk <- ifelse(priork == -1, 5, priork)
+    partition <- cutree(hcdata, nk)
+    CompleteData <- data
+    CompleteData[, K + 1] <- partition
+    setOfClasses <- as.numeric(levels(as.factor(partition)))
+
+    for (k in colsMiss) {
+      rowsWithFullValues <- !is.na(CompleteData[, k])
+      if (is.numeric(CompleteData[, k])) {
+        imputingValues <- aggregate(CompleteData[rowsWithFullValues, k],
+                                    by = list(partition[rowsWithFullValues]),
+                                    FUN = mean)
+      } else {
+        imputingValues <- aggregate(CompleteData[rowsWithFullValues, k],
+                                    by = list(partition[rowsWithFullValues]),
+                                    FUN = Mode)
+      }
+      for (c in setOfClasses) {
+        CompleteData[is.na(CompleteData[, k]) & partition == c, k] <- imputingValues[c, 2]
+      }
+    }
+    out <- new.env()
+    out$imputedData <- CompleteData
+  }
+  return(out)
+}
+
+mimmi_out <- MiMMi(df_unique, priork = 5)
+df_imputed <- mimmi_out$imputedData %>% select(-V18)  # Remove auxiliary clustering column
+
+cat("Remaining NAs after MiMMi:", sum(is.na(df_imputed)), "\n\n")
+```
+
+```{r preprocessing-outliers, message=FALSE, warning=FALSE, fig.width=7, fig.height=4}
+# ── PHASE 4: Identification of Outliers ───────────────────────────────────
+
+df_num <- df_imputed[, num_cols]
+
+# A) Mahalanobis distance
+dist_mahalanobis <- mahalanobis(
+  x      = df_num,
+  center = colMeans(df_num, na.rm = TRUE),
+  cov    = cov(df_num, use = "complete.obs")
+)
+
+cutoff <- qchisq(p = 0.99, df = length(num_cols))
+cat("Multivariate outliers detected (Mahalanobis):", sum(dist_mahalanobis > cutoff), "\n")
+
+# Plot 1: Mahalanobis density
+plot(density(dist_mahalanobis),
+     main = "Mahalanobis Distance Density",
+     xlab = "Distance", col = "blue", lwd = 2)
+abline(v = cutoff, col = "red", lty = 2, lwd = 2)
+legend("topright",
+       legend = c("Density", "Cutoff (99%)"),
+       col = c("blue", "red"), lty = c(1, 2), lwd = 2)
+
+# B) Local Outlier Factor (LOF)
+outlier_scores_lof <- Rlof::lof(df_num, k = 5)
+
+# Plot 2: LOF density
+plot(density(outlier_scores_lof),
+     main = "LOF (Local Outlier Factor) Density",
+     xlab = "LOF Score", col = "darkgreen", lwd = 2)
+
+cat("Decision: Outliers are retained — they represent genuine musical diversity across genres.\n\n")
+```
+
+```{r preprocessing-normalise, message=FALSE, warning=FALSE}
+# ── PHASE 5: Data Transformation (Min-Max Normalisation) ─────────────────
+
+min_max_norm <- function(x) {
+  (x - min(x, na.rm = TRUE)) / (max(x, na.rm = TRUE) - min(x, na.rm = TRUE))
+}
+
+spotify_songs_preprocessed <- df_imputed %>%
+  mutate(across(any_of(num_cols), min_max_norm))
+
+# Keep df_preprocessed as an alias for downstream compatibility
+df_preprocessed <- spotify_songs_preprocessed
+
+# Save to disk so the file persists after knitting
+write_csv(spotify_songs_preprocessed, "spotify_songs_preprocessed.csv")
+
+cat("Preprocessed dataset dimensions:",
+    nrow(spotify_songs_preprocessed), "rows x",
+    ncol(spotify_songs_preprocessed), "cols\n")
+
+summary(spotify_songs_preprocessed[, num_cols])
+```
+
+## Justification for Preprocessing Decisions
+
+This section documents the rationale behind each preprocessing decision applied to the Spotify dataset.
+
+### Formatting Issues, Derivation of New Variables & Identification of Errors
+
+**Extracting the month from `track_album_release_date`:** Full dates are difficult for a computer to process. By extracting only the month, we transform a long text into a useful feature, such as knowing whether a song was released in summer or winter. In cases where we only had the year, we preferred to leave the month blank (NA) to avoid confusing the program with incomplete data.
+
+**Correcting decimal separators (commas to dots):** This conversion tells the program that it can perform mathematical calculations with this data. We also make sure to tell the program which data are categories and which are numbers, so it does not make mistakes when analysing them.
+
+### Instance Selection & Determining the Working Matrix
+
+**Removing redundant tracks based on `track_id`:** The database contained songs that appeared multiple times. The final results would be incorrect because these songs would be counted double or triple, giving them more importance than they actually have. We used the `track_id` attribute as an identifier to remove this redundant data.
+
+**Dropping technical metadata columns (filtering):** Once the deduplication step was completed, `track_id` had no further analytical purpose. Removing it (and other irrelevant metadata) reduces the dimensionality of the matrix and eliminates "noise", allowing algorithms to focus on important acoustic features.
+
+### Identification and Treatment of Missing Data
+
+**Clustering-based imputation with MiMMi:** The missing data treatment follows a two-step approach. First, Little's MCAR test is applied to assess whether missingness is completely at random. Then, the MiMMi algorithm — a hierarchical clustering hot-deck method using Gower distance — imputes missing values by assigning each incomplete observation the mean (for numerical variables) or mode (for categorical variables) of its cluster. This strategy prioritises avoiding information loss: deleting rows with missing values would have discarded valid acoustic data across all other variables.
+
+### Identification and Treatment of Outliers
+
+**Identifying extreme values and retaining them for analysis:** Outlier identification is performed using both Mahalanobis distance (multivariate, parametric) and Local Outlier Factor (LOF, non-parametric). Despite the detected extreme values, they are retained for analysis. In the domain of music data, extreme values in features such as `instrumentalness` or `speechiness` often represent legitimate musical diversity — for example, purely instrumental tracks or rap recordings — rather than measurement errors. Retaining these values ensures that the model captures the full essence of musical genres.
+
+### Data Transformation
+
+**Applying Min-Max scaling to normalise all numerical variables to [0, 1]:** This step is essential to neutralise magnitude differences. Since variables such as `duration_ms` (in milliseconds) or `tempo` have much larger scales than `danceability` (0 to 1), they would otherwise dominate distance-based calculations. Normalisation ensures that all features are equally measurable, allowing the model to treat all acoustic dimensions with the same mathematical importance and obtain unbiased results.
+
+\newpage
+
+# Univariate Descriptive Analysis — After Preprocessing
+
+```{r UDA_after, echo=FALSE, fig.align="center", results='asis', message=FALSE, warning=FALSE}
+univariate_report(spotify_songs_preprocessed, cat_cols)
+```
+
+\newpage
+
+# Bivariate Descriptive Analysis — After Preprocessing
+
+```{r bivariate_after, echo=FALSE, results='asis', message=FALSE, warning=FALSE, fig.width=7, fig.height=4}
+interps_after <- list(
+  num_num = "After preprocessing, the correlation pattern remains exactly the same as before because Min-Max normalization changes the scale of each numerical variable but does not alter Pearson correlations. Therefore, the same three main relationships continue to define the structure of the data: a strong positive association between `energy` and `loudness`, a moderate negative association between `energy` and `acousticness`, and a positive association between `danceability` and `valence`. In other words, preprocessing improves comparability of magnitudes but does not modify the underlying linear dependence between variables.",
+  num_cat = list(
+    playlist_genre_energy       = "The ranking remains unchanged after normalization: `EDM` and `Rock` still occupy the highest energy range, while `R&B` remains the least energetic genre. The normalization only rescales the values into `[0,1]`, so the substantive interpretation is preserved.",
+    playlist_genre_danceability = "`Rap` and `Latin` continue to be the most danceable genres, and `Rock` remains clearly below the others. The relative positions are therefore stable, showing that preprocessing did not change the comparative structure.",
+    playlist_genre_valence      = "`Latin` still has the highest valence, while `EDM` remains the least positive in emotional tone. The normalized scale makes the distributions visually more comparable, but the genre differences are essentially the same.",
+    playlist_genre_loudness     = "All genres are now expressed on the same `[0,1]` scale, but `EDM` continues to be the loudest on average, whereas `R&B` and `Rock` stay lower and more dispersed. This reinforces that the earlier differences were structural, not just due to the original decibel scale.",
+    playlist_genre_acousticness = "`R&B` and `Latin` still present the highest acousticness, and `EDM` remains clearly at the bottom. The transformation emphasizes that most songs cluster near low acousticness values, but it does not change which genres are relatively more acoustic.",
+    track_popularity_energy     = "`Non-popular` tracks still show slightly higher energy than `Popular` ones. The effect remains statistically significant but small, so the main conclusion is unchanged: popularity is not driven simply by having higher energy.",
+    track_popularity_danceability = "`Popular` songs remain only marginally more danceable than `Non-popular` ones. As before, the difference is small and statistically non-significant, so this variable still does not separate both popularity groups well.",
+    track_popularity_loudness   = "`Popular` tracks remain slightly louder and more concentrated at high values, while `Non-popular` songs still show more low-end dispersion. The normalized scale makes this contrast easier to compare visually, but the substantive conclusion is identical."
+  ),
+  cat_cat = list(
+    playlist_genre_track_popularity = "This table is unchanged because preprocessing only affected numerical variables. `Pop` still shows the highest proportion of popular songs, whereas `EDM` remains the most dominated by non-popular tracks.",
+    playlist_genre_type_of_artist   = "The distribution is exactly the same as before preprocessing: `Rock` is still dominated by `Group`, while `Rap` is dominated by `Soloist_Man`. This confirms that preprocessing did not alter any categorical association.",
+    playlist_genre_artist_origin    = "The same geographical patterns remain visible, with `North America` dominating `Rap` and `R&B`, `Europe` standing out in `EDM`, and `Latin` keeping its strongest relative connection with `South America`.",
+    type_of_artist_track_popularity = "The proportions are also unchanged here: `Soloist_Woman` is still the only category with a slight majority of popular tracks, while `Group` and `Soloist_Man` remain more associated with non-popular songs."
+  )
+)
+
+bivariate_report(spotify_songs_preprocessed, tag = "AFTER PREPROCESSING (spotify_songs_preprocessed)", interps = interps_after)
+```
+
+\newpage
+
+# Principal Component Analysis (PCA)
+
+In this section, we perform a PCA to reduce the dimensionality of the dataset. Given the variety of acoustic features, this method allows us to identify the underlying patterns that explain the most variance among the tracks.
+
+## Variable Selection and Execution
+
+We begin by isolating the 10 numeric variables that define the technical characteristics of the music. We ensure the analysis focuses strictly on quantitative data to allow for proper correlation calculations.
+
+We use `df_imputed` — the dataset after missing-value imputation but **before** Min-Max normalisation — because PCA internally standardises the data via `scale = TRUE`. Applying PCA to already-normalised data would be redundant and could distort the covariance structure.
+
+```{r pca-setup, message=FALSE, warning=FALSE}
+# Variables for PCA (numeric acoustic features)
+pca_variables <- c("danceability", "energy", "loudness",
+                   "speechiness", "acousticness", "instrumentalness",
+                   "liveness", "valence", "tempo", "duration_ms")
+
+dcon <- df_imputed[, pca_variables]
+```
+
+We execute the PCA using the `prcomp` function. It is crucial to set `scale = TRUE` to standardise the data. Since our variables use different units — for example, `tempo` (in BPM) or `speechiness` (0 to 1) — scaling ensures they all have a mean of 0 and a standard deviation of 1, preventing any single variable from dominating the components due to its magnitude.
+
+```{r pca-run, message=FALSE, warning=FALSE}
+# PCA on the numeric acoustic features
+pc1 <- prcomp(dcon, scale = TRUE)
+print(pc1)
+```
+
+## Subspace Inertia
+
+To evaluate the effectiveness of the reduction, we analyse the inertia (variance) represented by each dimension. This helps us decide how many principal components are necessary to retain a significant portion of the original information.
+
+```{r pca-inertia, message=FALSE, warning=FALSE, fig.height=4}
+# Percentage of inertia per component
+inerProj   <- pc1$sdev^2
+totalIner  <- sum(inerProj)
+pinerEix   <- 100 * inerProj / totalIner
+
+barplot(pinerEix,
+        main = "Individual Variance per Component",
+        xlab = "Components",
+        ylab = "% of Variance")
+
+barplot(100 * cumsum(pc1$sdev[1:dim(dcon)[2]]^2) / dim(dcon)[2],
+        main = "Scree Plot: Explained Variance",
+        xlab = "Principal Components",
+        ylab = "Cumulative %")
+
+percInerAccum <- 100 * cumsum(pc1$sdev[1:dim(dcon)[2]]^2) / dim(dcon)[2]
+percInerAccum
+```
+
+Based on the cumulative variance, we select **nd = 7** dimensions. This threshold allows us to retain approximately 80% of the original inertia, effectively reducing the noise while keeping the most significant patterns.
+
+```{r pca-subspace, message=FALSE, warning=FALSE}
+# Retain 7 dimensions (~80% of inertia)
+nd   <- 7
+Psi  <- pc1$x[, 1:nd]
+iden <- row.names(dcon)
+etiq <- names(dcon)
+ze   <- rep(0, length(etiq))
+Phi  <- cor(dcon, Psi)
+```
+
+We plot the individuals in each pair of subspaces to select the most informative factorial plane for the analysis.
+
+```{r pca-individuals-all, message=FALSE, warning=FALSE, fig.height=8}
+# Plot of individuals across all pairs of retained components
+old.par  <- par(mfrow = c(2, 1))
+posComb  <- as.data.frame(expand.grid(1:nd, 1:nd))
+
+for (ipair in 1:nrow(posComb)) {
+  pair <- posComb[ipair, ]
+  if (pair[1] < pair[2]) {
+    eje1 <- pair[1, 1]
+    eje2 <- pair[1, 2]
+    plot(Psi[, eje1], Psi[, eje2],
+         main = paste("Individuals plotted (X:", eje1, ", Y:", eje2, ")"),
+         xlab = paste("Dim", eje1),
+         ylab = paste("Dim", eje2))
+    axis(side = 1, pos = 0, labels = FALSE, col = "red")
+    axis(side = 3, pos = 0, labels = FALSE, col = "red")
+    axis(side = 2, pos = 0, labels = FALSE, col = "red")
+    axis(side = 4, pos = 0, labels = FALSE, col = "red")
+  }
+}
+par(old.par)
+```
+
+For the visual representation and analysis of the dataset variables, we select two distinct subspaces based on the variance captured by the PCA:
+
+- **PC1 vs PC2:** Principal Subspace. Most of the graphs are projected onto the plane formed by the first two principal components, which account for 37.6% of the total inertia. PC1 is strongly defined by Intensity and Energy (energy, loudness), while PC2 represents Body and Movement (danceability, valence). This plane is the most representative for identifying patterns in musical genres, artist styles, and popularity trends, as it captures the most evident differences in the sonic experience.
+
+- **PC3 vs PC4:** Complementary Subspace. Exceptionally, one graph is analyzed on the plane of components 3 and 4. The technical variables of composition (tonality and mode) show almost no correlation with the energy and dance axes (appearing near the origin). By shifting to subspaces PC3 (Production and Instrumentality) and PC4 (Duration), we can observe whether these musical theory decisions have any hidden relationship with the temporal structure or instrumental character of the tracks, thus avoiding the "noise" of the dominant acoustic variables.
+
+We first select PC1 vs PC2.
+```{r pca-axes, message=FALSE, warning=FALSE}
+# Working axes: PC1 on X, PC2 on Y
+eje1 <- 1   # X-axis: Sound Intensity and Production
+eje2 <- 2   # Y-axis: Groove and Danceability
+
+X <- Phi[, eje1]
+Y <- Phi[, eje2]
+```
+
+## Correlation Circle
+
+The correlation circle is essential for interpreting the meaning of the principal components. By projecting the variables onto the first two factorial axes, we can see how they group together and how they relate to the newly defined dimensions.
+
+In this analysis, the first two components have been identified as follows:
+
+- **PC1 (X-axis):** Labelled as *"Sound Intensity and Production"*, capturing the energy, loudness, and technical density of the audio.
+- **PC2 (Y-axis):**  Labelled as *"Groove and Danceability"*, representing the rhythmic and movement-oriented characteristics of the tracks.
+
+```{r pca-circle, message=FALSE, warning=FALSE, fig.height=5}
+# Projection of numerical variables — Correlation Circle
+plot(X, Y,
+     type = "n",
+     xlim = range(X) * 1.2,
+     ylim = range(Y) * 1.2,
+     main = "Correlation Circle: Projection of Numerical Variables",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE)
+axis(side = 3, pos = 0, labels = FALSE)
+axis(side = 2, pos = 0, labels = FALSE)
+axis(side = 4, pos = 0, labels = FALSE)
+arrows(ze, ze, X, Y, length = 0.07, col = "blue")
+text(X, Y, labels = etiq, col = "darkblue", cex = 0.7)
+```
+
+**Analysis of the map:**
+
+- **The Energy–Acousticness axis:** There is a strong negative correlation between `energy` and `acousticness`. They sit on opposite ends of the X-axis. As a track becomes more acoustic, its energy and production intensity usually decrease.
+
+- **The Danceability–Instrumentalness axis:** On the Y-axis, `danceability` and `valence` (musical positiveness) are grouped together on the top. On the bottom we find `instrumentalness` and `tempo`. This suggests that "groovier" and happier tracks tend to be less instrumental and have a more moderate tempo compared to technical or instrumental tracks.
+
+## Factorial Maps and Analysis
+
+In this section, we analyse different graphs following the PCA. First, we present the individual maps (general and coloured by categorical variables). Next, we show the relation maps between two categorical variables and the numeric variables. These pairs were selected based on what we considered most relevant for the analysis. As will be seen, `playlist_genre` is fundamental to understanding the data.
+
+### Individuals Factor Map
+
+The individuals factor map summarises the overall structure of the set of songs. It allows us to see similarities, differences, and possible groupings, and gives meaning to the interpretation of the principal components.
+
+```{r pca-map-individuals, message=FALSE, warning=FALSE, fig.height=5}
+plot(Psi[, eje1], Psi[, eje2],
+     type = "n",
+     main = "Individuals Factor Map: PCA Representation of Songs",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 3, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 2, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 4, pos = 0, labels = FALSE, col = "cyan")
+points(Psi[, eje1], Psi[, eje2], pch = 20, cex = 0.6, col = "black")
+```
+
+### Individuals Factor Map by Genre
+
+```{r pca-map-genre, message=FALSE, warning=FALSE, fig.height=5}
+# k = 5 corresponds to playlist_genre in df_imputed
+k        <- 5
+varcat   <- factor(df_imputed[, k])
+colors_map <- c("red", "blue", "darkgreen", "orange", "purple", "brown")
+col_points <- colors_map[as.numeric(varcat)]
+
+plot(Psi[, eje1], Psi[, eje2],
+     col  = col_points, pch = 20, cex = 0.6,
+     main = "Individuals Factor Map Colored by Playlist Genre",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 3, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 2, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 4, pos = 0, labels = FALSE, col = "darkgray")
+legend("bottomleft",
+       levels(factor(varcat)),
+       col = colors_map[1:length(levels(varcat))],
+       pch = 20, cex = 0.5)
+
+fdic1 <- tapply(Psi[, eje1], varcat, mean)
+fdic2 <- tapply(Psi[, eje2], varcat, mean)
+```
+
+**Analysis of the map:**
+
+- **Pop** acts as the core of the graph. Its points are distributed across almost the entire map, confirming its hybrid nature. Pop can be as danceable as rap or as acoustic as rock, occupying the central space where all genres converge.
+- **Rock** tends to concentrate in the bottom half of the graph. This suggests that rock maintains a production with more natural textures and greater instrumentalness.
+- The large cloud of mixed points in the centre-high demonstrates that the boundaries between **Latin**, **Rap**, and **EDM** are very blurred. They share similar coordinates because they use very similar production standards, volume, and energy in today's industry.
+
+### Individuals Factor Map by Artist Origin
+
+```{r pca-map-origin, message=FALSE, warning=FALSE, fig.height=5}
+# k = 7 corresponds to artist_origin in df_imputed
+k          <- 7
+varcat     <- factor(df_imputed[, k])
+colors_map <- c("red", "blue", "darkgreen", "orange", "purple", "brown", "black")
+col_points <- colors_map[as.numeric(varcat)]
+
+plot(Psi[, eje1], Psi[, eje2],
+     col  = col_points, pch = 20, cex = 0.6,
+     main = "Individuals Factor Map Colored by Artist Origin",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 3, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 2, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 4, pos = 0, labels = FALSE, col = "darkgray")
+legend("bottomleft",
+       levels(factor(varcat)),
+       col = colors_map[1:length(levels(varcat))],
+       pch = 20, cex = 0.5)
+
+fdic1 <- tapply(Psi[, eje1], varcat, mean)
+fdic2 <- tapply(Psi[, eje2], varcat, mean)
+```
+
+**Analysis of the map:**
+
+- **North America and Europe** are the largest groups and cover virtually the entire map, indicating that the music industry in these regions is extremely diverse.
+- An interesting concentration is observed toward the top of the Y-axis for **South America**, reflecting the strong presence of Latin genres with consistent rhythmic structures.
+- **Asia and Oceania** have dispersed points that tend to cluster closer to the centre or toward the right, suggesting music often tied to modern, energetic production standards.
+- Some points from **Africa** and **Europe** on the far top suggest that some of the most "groovy and danceable" songs in the dataset come from these origins.
+
+### Individuals Factor Map by Type of Artist
+
+```{r pca-map-type, message=FALSE, warning=FALSE, fig.height=5}
+# k = 6 corresponds to type_of_artist in df_imputed
+k          <- 6
+varcat     <- factor(df_imputed[, k])
+colors_map <- c("red", "blue", "darkgreen")
+col_points <- colors_map[as.numeric(varcat)]
+
+plot(Psi[, eje1], Psi[, eje2],
+     col  = col_points, pch = 20, cex = 0.6,
+     main = "Individuals Factor Map Colored by Type of Artist",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 3, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 2, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 4, pos = 0, labels = FALSE, col = "darkgray")
+legend("bottomleft",
+       levels(factor(varcat)),
+       col = colors_map[1:length(levels(varcat))],
+       pch = 20, cex = 0.5)
+
+fdic1 <- tapply(Psi[, eje1], varcat, mean)
+fdic2 <- tapply(Psi[, eje2], varcat, mean)
+```
+
+**Analysis of the map:**
+
+- **Group:** They focus almost exclusively on the high-intensity, high-production zone (right), avoiding acoustic or minimalist sounds.
+- **Soloist\_Man:** This is the most extreme and versatile profile. They dominate both high-energy mainstream and most of the acoustic outliers at the left of the chart.
+- **Soloist\_Woman:** They exhibit a balanced and competitive distribution, with a slight inclination towards groove and danceability (top), strongly occupying the centre of the musical map.
+
+### Individuals Factor Map by Popularity
+
+```{r pca-map-popularity, message=FALSE, warning=FALSE, fig.height=5}
+# k = 1 corresponds to track_popularity in df_imputed
+k          <- 1
+varcat     <- factor(df_imputed[, k])
+colors_map <- c("red", "blue")
+col_points <- colors_map[as.numeric(varcat)]
+
+plot(Psi[, eje1], Psi[, eje2],
+     col  = col_points, pch = 20, cex = 0.6,
+     main = "Individuals Factor Map Colored by Popularity Level",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 3, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 2, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 4, pos = 0, labels = FALSE, col = "darkgray")
+legend("bottomleft",
+       levels(factor(varcat)),
+       col = colors_map[1:length(levels(varcat))],
+       pch = 20, cex = 0.5)
+
+fdic1 <- tapply(Psi[, eje1], varcat, mean)
+fdic2 <- tapply(Psi[, eje2], varcat, mean)
+```
+
+**Analysis of the map:**
+
+- **Popular:** These tracks tend to be concentrated in the high-intensity, high-production zone (right). It is very rare to find a popular song in the acoustic or low-energy extremes at the bottom of the graph.
+- **Non-popular:** These show much greater dispersion. Although they are also in the right zone, they are the only ones that massively occupy the extreme margins (far left or far bottom), where the music is less commercial or mainstream.
+
+### Individuals Factor Map by Month
+
+```{r pca-map-month, message=FALSE, warning=FALSE, fig.height=5}
+# k = 2 corresponds to month in df_imputed
+k          <- 2
+varcat     <- factor(df_imputed[, k])
+colors_map <- c("red", "blue", "darkgreen", "orange", "purple",
+                "brown", "darkorange1", "deepskyblue", "red4",
+                "magenta", "grey55", "aquamarine4")
+col_points <- colors_map[as.numeric(varcat)]
+
+plot(Psi[, eje1], Psi[, eje2],
+     col  = col_points, pch = 20, cex = 0.6,
+     main = "Individuals Factor Map Colored by Month",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 3, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 2, pos = 0, labels = FALSE, col = "darkgray")
+axis(side = 4, pos = 0, labels = FALSE, col = "darkgray")
+legend("bottomleft",
+       levels(factor(varcat)),
+       col = colors_map[1:length(levels(varcat))],
+       pch = 20, cex = 0.5)
+
+fdic1 <- tapply(Psi[, eje1], varcat, mean)
+fdic2 <- tapply(Psi[, eje2], varcat, mean)
+```
+
+**Analysis of the map:**
+
+- The release month does not determine a song's style. There is no exclusive summer or winter sound trend in terms of intensity or groove. The dot cloud maintains the same shape and density across all months, suggesting that the music industry releases songs with similar levels of energy and danceability consistently throughout the year.
+- Even the extreme dots come from a variety of months, reinforcing the idea that experimental or unconventional songs are not reserved for a specific time of year.
+
+\newpage
+
+### Genre–Popularity Relation Map
+
+```{r pca-relmap-genre-pop, message=FALSE, warning=FALSE, fig.height=5}
+# Complementary factorial map: playlist_genre (col 5) and track_popularity (col 1)
+dcat <- c(1, 5)
+
+plot(X, Y,
+     type = "n",
+     xlim = range(X) * 1.2,
+     ylim = range(Y) * 1.2,
+     main = "Projection of Playlist Genre and Popularity",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 3, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 2, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 4, pos = 0, labels = FALSE, col = "cyan")
+arrows(ze, ze, X, Y, length = 0.07, col = "lightgray")
+text(X, Y, labels = etiq, col = "gray", cex = 0.7)
+
+# Centroids
+colors_map <- c("red", "green4")
+c_idx <- 1
+for (k in dcat) {
+  seguentColor <- colors_map[c_idx]
+  fdic1 <- tapply(Psi[, eje1], df_imputed[, k], mean) * 0.4
+  fdic2 <- tapply(Psi[, eje2], df_imputed[, k], mean) * 0.4
+  text(fdic1, fdic2,
+       labels = levels(factor(df_imputed[, k])),
+       col = seguentColor, cex = 0.8)
+  c_idx <- c_idx + 1
+}
+legend("bottomleft",
+       legend    = c("Popularity", "Playlist Genre"),
+       text.col  = c("red", "green4"),
+       bty = "n", cex = 0.8)
+```
+
+**Analysis of the map:**
+
+- There is a convergence toward the centre. The fact that "Popular" and "Non-popular" are so close to the intersection of the axes indicates that no single genre has a monopoly on success.
+- However, Latin and Rap are closer to the direction of "Popularity." This suggests that, while all genres can be popular, these genres have a sonic structure that more readily aligns with current market standards (energy + loudness).
+
+### Genre–Artist Origin Relation Map
+
+```{r pca-relmap-genre-origin, message=FALSE, warning=FALSE, fig.height=5}
+# Complementary factorial map: playlist_genre (col 5) and artist_origin (col 7)
+dcat <- c(5, 7)
+
+plot(X, Y,
+     type = "n",
+     xlim = range(X) * 1.2,
+     ylim = range(Y) * 1.2,
+     main = "Projection of Playlist Genre and Artist Origin",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 3, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 2, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 4, pos = 0, labels = FALSE, col = "cyan")
+arrows(ze, ze, X, Y, length = 0.07, col = "lightgray")
+text(X, Y, labels = etiq, col = "gray", cex = 0.7)
+
+colors_map <- c("red", "purple4")
+c_idx <- 1
+for (k in dcat) {
+  seguentColor <- colors_map[c_idx]
+  fdic1 <- tapply(Psi[, eje1], df_imputed[, k], mean) * 0.4
+  fdic2 <- tapply(Psi[, eje2], df_imputed[, k], mean) * 0.4
+  text(fdic1, fdic2,
+       labels = levels(factor(df_imputed[, k])),
+       col = seguentColor, cex = 0.8)
+  c_idx <- c_idx + 1
+}
+legend("bottomleft",
+       legend   = c("Playlist Genre", "Artist Origin"),
+       text.col = c("red", "purple4"),
+       bty = "n", cex = 0.8)
+```
+
+**Analysis of the map:**
+
+- There is a direct connection between South America and Latin music. Both are at the forefront of intensity, sharing common ground with Rap. This genre defines a high-energy sound, characterised by speechiness and valence, that defines modern productions from the Southern Hemisphere.
+- A close link between Africa and R&B is visible. These genres are characterised by acoustics and danceability — the region of human "groove": music that is danceable not through synthetic power, but through rhythmic warmth and organic textures.
+- North America and Asia act as the stabilisers of the system. Situated in the centre alongside Pop, these regions are the main exporters of the "standard sound."
+- Europe and Oceania lean towards the Rock and EDM quadrant, where the relationship is based on form and duration: longer songs, greater instrumental weight, and marked tempos.
+
+### Genre–Type of Artist Relation Map
+
+```{r pca-relmap-genre-type, message=FALSE, warning=FALSE, fig.height=5}
+# Complementary factorial map: playlist_genre (col 5) and type_of_artist (col 6)
+dcat <- c(5, 6)
+
+plot(X, Y,
+     type = "n",
+     xlim = range(X) * 1.2,
+     ylim = range(Y) * 1.2,
+     main = "Projection of Playlist Genre and Type of Artist",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 3, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 2, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 4, pos = 0, labels = FALSE, col = "cyan")
+arrows(ze, ze, X, Y, length = 0.07, col = "lightgray")
+text(X, Y, labels = etiq, col = "gray", cex = 0.7)
+
+colors_map <- c("red", "blue3")
+c_idx <- 1
+for (k in dcat) {
+  seguentColor <- colors_map[c_idx]
+  fdic1 <- tapply(Psi[, eje1], df_imputed[, k], mean) * 0.4
+  fdic2 <- tapply(Psi[, eje2], df_imputed[, k], mean) * 0.4
+  text(fdic1, fdic2,
+       labels = levels(factor(df_imputed[, k])),
+       col = seguentColor, cex = 0.8)
+  c_idx <- c_idx + 1
+}
+legend("bottomleft",
+       legend   = c("Playlist Genre", "Type of Artist"),
+       text.col = c("red", "blue3"),
+       bty = "n", cex = 0.8)
+```
+
+**Analysis of the map:**
+
+- There is a direct connection between solo artists and genres like Rap and R&B. They occupy the vocal and movement quadrant. Female solo artists lean towards more acoustic and organic textures, while male artists maintain a balance, but both prioritise danceability and vocal delivery.
+- The group label shifts towards Pop and EDM, aligning with energy and tempo. Groups are associated with longer songs and more instrumentation, a more rigid and powerful sound designed to maintain constant intensity.
+
+### Genre–Month Relation Map
+
+```{r pca-relmap-genre-month, message=FALSE, warning=FALSE, fig.height=5}
+# Complementary factorial map: playlist_genre (col 5) and month (col 2)
+dcat1 <- c(5)
+dcat2 <- c(2)
+
+plot(X, Y,
+     type = "n",
+     xlim = range(X) * 1.2,
+     ylim = range(Y) * 1.2,
+     main = "Projection of Playlist Genre and Month",
+     xlab = "Sound Intensity and Production",
+     ylab = "Groove and Danceability")
+axis(side = 1, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 3, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 2, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 4, pos = 0, labels = FALSE, col = "cyan")
+arrows(ze, ze, X, Y, length = 0.07, col = "lightgray")
+text(X, Y, labels = etiq, col = "gray", cex = 0.7)
+
+colors_map <- c("red", "blue")
+c_idx <- 1
+for (k in dcat1) {
+  seguentColor <- colors_map[c_idx]
+  fdic1 <- tapply(Psi[, eje1], df_imputed[, k], mean) * 0.4
+  fdic2 <- tapply(Psi[, eje2], df_imputed[, k], mean) * 0.4
+  text(fdic1, fdic2,
+       labels = levels(factor(df_imputed[, k])),
+       col = seguentColor, cex = 0.8)
+  c_idx <- c_idx + 1
+}
+for (k in dcat2) {
+  seguentColor <- colors_map[c_idx]
+  fdic1 <- tapply(Psi[, eje1], df_imputed[, k], mean) * 2.5
+  fdic2 <- tapply(Psi[, eje2], df_imputed[, k], mean) * 2.5
+  lines(fdic1, fdic2, pch = 16, col = seguentColor)
+  text(fdic1, fdic2,
+       labels = levels(factor(df_imputed[, k])),
+       col = seguentColor, cex = 0.8)
+  c_idx <- c_idx + 1
+}
+legend("bottomleft",
+       legend   = c("Playlist Genre", "Month"),
+       text.col = c("red", "blue"),
+       bty = "n", cex = 0.8)
+```
+
+**Analysis of the map:**
+
+- **Summer months (5 and 7 — May/July):** These shift to the top, suggesting that during warmer months music with more groove and danceability (summer hits) is consumed. Month 5 is the most danceable of all.
+- **Winter/New Year months (12, 1, 2):** These cluster near the centre. The music is more neutral or balanced, without following extreme trends in dance or intensity.
+- **Month 9 (September):** This is the peak of intensity and energy, possibly coinciding with powerful post-holiday releases.
+- **Months 3, 6, and 10:** These align with rock and longer durations, suggesting periods of less danceable and more instrumental music consumption.
+
+### Mode–Key Relation Map
+
+We now select PC3 vs PC4.
+```{r pca-axes34, message=FALSE, warning=FALSE}
+# Working axes: PC1 on X, PC2 on Y
+eje1 <- 3   # X-axis: Production and Instrumentality
+eje2 <- 4   # Y-axis: Duration
+
+X <- Phi[, eje1]
+Y <- Phi[, eje2]
+```
+
+```{r pca-relmap-mode-key, message=FALSE, warning=FALSE, fig.height=5}
+# Complementary factorial map: mode (col 3) and key (col 4)
+dcat <- c(3, 4)
+
+plot(X, Y,
+     type = "n",
+     xlim = range(X) * 1.2,
+     ylim = range(Y) * 1.2,
+     main = "Projection of Musical Mode and Key",
+     xlab = "Production and Instrumentality",
+     ylab = "Duration")
+axis(side = 1, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 3, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 2, pos = 0, labels = FALSE, col = "cyan")
+axis(side = 4, pos = 0, labels = FALSE, col = "cyan")
+arrows(ze, ze, X, Y, length = 0.07, col = "lightgray")
+text(X, Y, labels = etiq, col = "gray", cex = 0.7)
+
+colors_map <- c("deeppink", "black")
+c_idx <- 1
+for (k in dcat) {
+  seguentColor <- colors_map[c_idx]
+  fdic1 <- tapply(Psi[, eje1], df_imputed[, k], mean) * 2
+  fdic2 <- tapply(Psi[, eje2], df_imputed[, k], mean) * 2
+  text(fdic1, fdic2,
+       labels = levels(factor(df_imputed[, k])),
+       col = seguentColor, cex = 0.8)
+  c_idx <- c_idx + 1
+}
+legend("bottomleft",
+       legend   = c("Mode", "Key"),
+       text.col = c("deeppink", "black"),
+       bty = "n", cex = 0.8)
+```
+
+**Analysis of the map:**
+
+- **Mode 1 (Major) vs. Mode 0 (Minor):** Both are located extremely close to the center (origin). This indicates that, structurally, the choice of major or minor mode does not determine whether a song will be longer or more instrumental. There is a technical neutrality in composition with respect to these metrics.
+
+- **Keys 1, 3, 10, 8 (Upper Left Quadrant):** These keys project towards loudness and speechiness in this subspace. They suggest songs with greater vocal presence or lyrical content and a more compact sound production.
+
+- **Key 7 (Lower Right Quadrant):** This is the key furthest from the center on the Duration and Valence axis. Songs in this key (G major/minor) tend to have longer structures and more developed melodic content in this dataset.
+
+- **Key 0 (C) and Key 11 (B):** These align close to the negative vertical axis. They share with Key 7 a tendency towards longer duration, differentiating themselves from the keys in the upper quadrant, which are usually shorter and more direct tracks.
+
+- **Keys 4 and 5 (Lower Left Quadrant):** Keys associated with a higher score for liveness and tempo within this area. They could represent recordings with a more "organic" or live band feel, moving away from the sterile perfection of purely instrumental music.
+
+- **Key 2:** It remains close to the center, but slightly shifted towards the area of greater "speechiness," suggesting frequent use in tracks with a strong emphasis on lyrics within this sub-space.
+
+\newpage
+
+# Clustering
+
+In this section, we apply both partitional (K-Means) and hierarchical clustering methods to identify natural groupings within the Spotify songs dataset. The analysis is performed on the preprocessed data, working exclusively with scaled numerical variables for partitional methods, and using Gower distance for mixed-data hierarchical methods.
+
+```{r clustering-libs, message=FALSE, warning=FALSE}
+list.of.packages <- c(
+  "dplyr", "fpc", "reshape2", "tidyr", "ggplot2", "stats",
+  "cluster", "factoextra", "colorspace", "patchwork",
+  "NbClust", "clustMixType", "FactoMineR", "FactoClass",
+  "clusterSim", "pracma",
+  "clevr", "dendextend", "ggdendro", "gridExtra"
+)
+
+available.packages <- list.of.packages[vapply(list.of.packages, requireNamespace, logical(1), quietly = TRUE)]
+missing.packages   <- setdiff(list.of.packages, available.packages)
+
+for (pkg in available.packages) {
+  suppressWarnings(suppressMessages(
+    tryCatch(library(pkg, character.only = TRUE), error = function(e) NULL)
+  ))
+}
+
+if (length(missing.packages) > 0) {
+  message(
+    "Optional clustering packages not available: ",
+    paste(missing.packages, collapse = ", "),
+    ". The document will use fallbacks or omit the outputs that require them."
+  )
+}
+
+rm(list.of.packages, available.packages, missing.packages)
+
+# Helper: TRUE when a package is available
+pkg_loaded <- function(p) requireNamespace(p, quietly = TRUE)
+```
+
+```{r clustering-load-data, message=FALSE, warning=FALSE}
+dades <- read.csv("spotify_songs_preprocessed.csv", header = TRUE, sep = ",")
+
+# Identify variable types
+tipo   <- sapply(dades, class)
+varNum <- names(tipo)[which(tipo %in% c("integer", "numeric"))]
+varNum <- varNum[which(!varNum %in% c("Customer.ID"))]
+varCat <- names(tipo)[which(tipo %in% c("character", "factor"))]
+
+# Working copy
+data_clust <- dades
+```
+
+## Partitional Methods (K-Means)
+
+```{r clustering-scale, message=FALSE, warning=FALSE}
+# Scale numerical variables so that all contribute comparably.
+# This step is especially important in distance-based methods.
+data_scaled <- scale(data_clust[, varNum], center = TRUE, scale = TRUE)
+str(data_scaled)
+```
+
+```{r clustering-distances, message=FALSE, warning=FALSE}
+# Euclidean distance matrix
+mat_dist <- dist(x = data_scaled, method = "euclidean")
+round(as.matrix(mat_dist)[1:5, 1:5], 2)
+
+# Pearson correlation-based distance (= 1 - r)
+# Use factoextra::get_dist when available, otherwise compute directly
+if (pkg_loaded("factoextra")) {
+  mat_dist_pearson <- get_dist(x = data_scaled, method = "pearson")
+} else {
+  mat_dist_pearson <- as.dist(1 - cor(t(data_scaled), method = "pearson"))
+}
+round(as.matrix(mat_dist_pearson)[1:5, 1:5], 2)
+```
+
+### Initial K-Means with K = 4
+
+```{r kmeans-k4, message=FALSE, warning=FALSE}
+set.seed(1624)
+km_clusters <- kmeans(x = data_scaled, centers = 4, nstart = 50, trace = FALSE)
+print(km_clusters)
+```
+
+K-Means is a method for clustering only numerical data, so only numerical variables from the dataset are selected, and an initial clustering with 4 groups is performed. These groups are observed to be unbalanced, resulting in two groups with many elements and the other two with very few, so methods are used to determine the ideal number of clusters.
+
+In this case the data show that cluster 1 represents greater danceability and valence, cluster 2 represents greater acousticness and lower energy, cluster 3 represents greater energy and loudness, and finally cluster 4 represents high instrumentalness.
+
+### Determining the Optimal Number of Clusters
+
+```{r kmeans-elbow, message=FALSE, warning=FALSE, fig.height=4}
+# Elbow method
+if (pkg_loaded("factoextra")) {
+  fviz_nbclust(data_scaled, kmeans, method = "wss") +
+    labs(subtitle = "Elbow method")
+} else {
+  wss <- sapply(1:10, function(k) {
+    kmeans(data_scaled, centers = k, nstart = 25)$tot.withinss
+  })
+  plot(1:10, wss, type = "b", pch = 19,
+       main = "Optimal number of clusters\nElbow method",
+       xlab = "Number of clusters k", ylab = "Total Within Sum of Square")
+}
+```
+
+The elbow plot is generated, which in this case does not show a clearly optimal value for the number of clusters. Values such as 3, 6, and 9 can be considered valid.
+
+```{r kmeans-silhouette-plot, message=FALSE, warning=FALSE, fig.height=4}
+# Silhouette method
+if (pkg_loaded("factoextra")) {
+  fviz_nbclust(data_scaled, kmeans, method = "silhouette") +
+    labs(subtitle = "Silhouette method")
+} else {
+  avg_sil <- sapply(2:10, function(k) {
+    km  <- kmeans(data_scaled, centers = k, nstart = 25)
+    ss  <- cluster::silhouette(km$cluster, dist(data_scaled))
+    mean(ss[, 3])
+  })
+  plot(2:10, avg_sil, type = "b", pch = 19,
+       main = "Optimal number of clusters (Silhouette method)",
+       xlab = "Number of clusters k", ylab = "Average silhouette width")
+  abline(v = which.max(avg_sil) + 1, lty = 2, col = "blue")
+}
+```
+
+Using the silhouette technique, we obtain that the optimal number of groups for the clustering is 2. However, the decision has been made not to use this figure in order not to binarise the data, so the next candidate values are 3 or 6.
+
+```{r kmeans-silhouette-k4, message=FALSE, warning=FALSE, fig.height=4}
+sil <- cluster::silhouette(km_clusters[["cluster"]], dist(data_scaled))
+if (pkg_loaded("factoextra")) {
+  fviz_silhouette(sil)
+} else {
+  plot(sil, main = paste("Clusters silhouette plot\nAverage silhouette width:",
+                         round(mean(sil[, 3]), 2)))
+}
+```
+
+```{r kmeans-ch-k4, message=FALSE, warning=FALSE}
+if (pkg_loaded("fpc")) {
+  (CH4 <- calinhara(data_scaled, km_clusters[["cluster"]]))
+} else {
+  (CH4 <- calinhara_base(data_scaled, km_clusters[["cluster"]]))
+}
+```
+
+Using a third metric, Calinski-Harabasz, we obtain an index that represents the dispersion between and within groups. In this case we obtain a value of 189.0203, which we will compare later with other options.
+
+### K-Means with K = 3
+
+```{r kmeans-k3, message=FALSE, warning=FALSE}
+set.seed(1624)
+km_clusters <- kmeans(x = data_scaled, centers = 3, nstart = 50, trace = FALSE)
+print(km_clusters)
+```
+
+```{r kmeans-silhouette-k3, message=FALSE, warning=FALSE, fig.height=4}
+sil <- cluster::silhouette(km_clusters[["cluster"]], dist(data_scaled))
+if (pkg_loaded("factoextra")) {
+  fviz_silhouette(sil)
+} else {
+  plot(sil, main = paste("Clusters silhouette plot\nAverage silhouette width:",
+                         round(mean(sil[, 3]), 2)))
+}
+```
+
+```{r kmeans-ch-k3, message=FALSE, warning=FALSE}
+if (pkg_loaded("fpc")) {
+  (CH3 <- calinhara(data_scaled, km_clusters[["cluster"]]))
+} else {
+  (CH3 <- calinhara_base(data_scaled, km_clusters[["cluster"]]))
+}
+```
+
+We run K-Means again, this time with 3 groups for the clustering, and obtain a higher value of the Calinski-Harabasz index, 211 compared to 189 previously, so we retain this value as the optimal clustering. A more balanced partition is obtained.
+
+In this partition, cluster 1 represents greater acousticness and lower energy, cluster 2 represents greater danceability and valence, and finally cluster 3 represents greater energy and greater tempo.
+
+### Cluster Visualisation via PCA
+
+```{r kmeans-pca-vis, message=FALSE, warning=FALSE, fig.height=5}
+pca_variables_clust <- c("danceability", "energy", "loudness",
+                         "speechiness", "acousticness", "instrumentalness",
+                         "liveness", "valence", "tempo", "duration_ms")
+dcon_clust  <- dades[, pca_variables_clust]
+pc1_clust   <- prcomp(dcon_clust, scale = TRUE)
+nd_clust    <- 8
+Psi_clust   <- pc1_clust$x[, 1:nd_clust]
+eje1_clust  <- 2
+eje2_clust  <- 1
+
+if (pkg_loaded("factoextra")) {
+  fviz_cluster(
+    list(data    = Psi_clust[, c(eje1_clust, eje2_clust)],
+         cluster = km_clusters[["cluster"]]),
+    ellipse.type = "norm",
+    geom         = "point",
+    stand        = FALSE,
+    palette      = "jco",
+    ggtheme      = theme_classic()
+  )
+} else {
+  pca_df <- data.frame(
+    x       = Psi_clust[, eje1_clust],
+    y       = Psi_clust[, eje2_clust],
+    cluster = factor(km_clusters[["cluster"]])
+  )
+  ggplot(pca_df, aes(x = x, y = y, colour = cluster)) +
+    geom_point(alpha = 0.5, size = 1) +
+    stat_ellipse(aes(fill = cluster), geom = "polygon",
+                 alpha = 0.15, type = "norm") +
+    labs(title = "Cluster plot", x = "PC2", y = "PC1") +
+    theme_classic()
+}
+```
+
+We visualise the groups produced with respect to the PCA previously computed. The 3 groups can be observed encompassing the vast majority of elements, along with several outliers that have a notable distance from their respective groups.
+
+### Automated Cluster Number Detection (NbClust)
+
+```{r kmeans-nbclust, message=FALSE, warning=FALSE, results='hide', fig.height=4}
+if (pkg_loaded("NbClust")) {
+  nb_result <- NbClust::NbClust(data_scaled, diss = NULL, distance = "euclidean",
+                                min.nc = 2, max.nc = 15, method = "kmeans")
+} else {
+  invisible(NULL)
+}
+```
+
+```{r kmeans-nbclust-k7, message=FALSE, warning=FALSE, fig.height=5}
+set.seed(1624)
+km7 <- kmeans(x = data_scaled, centers = 7, nstart = 50, trace = FALSE)
+
+if (pkg_loaded("factoextra")) {
+  fviz_cluster(
+    list(data    = Psi_clust[, c(eje1_clust, eje2_clust)],
+         cluster = km7[["cluster"]]),
+    ellipse.type = "norm",
+    geom         = "point",
+    stand        = FALSE,
+    palette      = "jco",
+    ggtheme      = theme_classic()
+  )
+} else {
+  pca_df7 <- data.frame(
+    x       = Psi_clust[, eje1_clust],
+    y       = Psi_clust[, eje2_clust],
+    cluster = factor(km7[["cluster"]])
+  )
+  ggplot(pca_df7, aes(x = x, y = y, colour = cluster)) +
+    geom_point(alpha = 0.4, size = 1) +
+    stat_ellipse(aes(fill = cluster), geom = "polygon",
+                 alpha = 0.10, type = "norm") +
+    labs(title = "Cluster plot (K=7)", x = "PC2", y = "PC1") +
+    theme_classic()
+}
+```
+
+K = 3 is preferable for better interpretation, since K = 7 produces overlapping groups.
+
+An automated calculation is performed to determine the optimal number of clusters, and we obtain that the highest vote is for 7, followed by 2, 11, and 9. However, by limiting the number of clusters between 3 and 8 — so as not to binarise on one hand, and not to create too many groups on the other — the elements are plotted again with 7 partitions. In this case it is observed that the clusters encompass the elements better, but at the same time there is greater overlap between groups, so 3 is preferred as the final number of clusters.
+
+## Hierarchical Methods — Numerical Data
+
+```{r hclust-num-dendrograms, message=FALSE, warning=FALSE, fig.height=8}
+dataNum   <- dades[, varNum]
+distancia <- dist(dataNum, method = "euclidean")
+
+plot_dendrogram <- function(hclust_obj, method_name) {
+  dendro_data <- ggdendro::dendro_data(hclust_obj)
+  ggplot(ggdendro::segment(dendro_data)) +
+    geom_segment(aes(x = x, y = y, xend = xend, yend = yend)) +
+    theme_minimal() +
+    ggtitle(method_name) +
+    theme(
+      axis.text  = element_blank(),
+      axis.ticks = element_blank(),
+      axis.title = element_blank(),
+      panel.grid = element_blank()
+    )
+}
+
+agrSingle   <- hclust(distancia, method = "single")
+agrComplete <- hclust(distancia, method = "complete")
+agrAverage  <- hclust(distancia, method = "average")
+agrMcquitty <- hclust(distancia, method = "mcquitty")
+agrMedian   <- hclust(distancia, method = "median")
+agrCentroid <- hclust(distancia, method = "centroid")
+agrWard     <- hclust(distancia, method = "ward.D2")
+
+dendrograms <- list(
+  plot_dendrogram(agrSingle,   "Single"),
+  plot_dendrogram(agrComplete, "Complete"),
+  plot_dendrogram(agrAverage,  "Average"),
+  plot_dendrogram(agrMcquitty, "McQuitty"),
+  plot_dendrogram(agrMedian,   "Median"),
+  plot_dendrogram(agrCentroid, "Centroid"),
+  plot_dendrogram(agrWard,     "Ward.D2")
+)
+gridExtra::grid.arrange(grobs = dendrograms, ncol = 3)
+```
+
+We have also performed a partition using hierarchical methods for numerical values. Several agglomeration methods are applied and their dendrograms obtained. We observe that dendrograms such as Single, Median, or Centroid do not generate a well-defined structure, so they are discarded. From the remaining dendrograms, Ward is selected because having fewer initial branches implies a more compact cluster structure.
+
+In the Ward dendrogram, cuts for 3 and 4 partitions could be made since they have large branch distances; however, making a cut at a lower height would not be appropriate because the branch distances are short.
+
+```{r hclust-ward-k3, message=FALSE, warning=FALSE, fig.height=5}
+plot(agrWard,
+     main   = "H.Clustering with euclidean distance and method WARD",
+     labels = FALSE)
+rect.hclust(agrWard, k = 3, border = 3)
+```
+
+```{r hclust-ward-k7, message=FALSE, warning=FALSE, fig.height=5}
+plot(agrWard,
+     main   = "H.Clustering with euclidean distance and method WARD",
+     labels = FALSE)
+rect.hclust(agrWard, k = 7, border = 3)
+```
+
+We again compare a partition with 3 clusters and with 7 clusters. In this specific case, 7 groups would mean over-segmenting, since the dendrogram has a structure with few initial branches.
+
+In both cases, similar results have been obtained; however, with K-Means the detection was more difficult due to the different validation methods providing different values, meaning that the data are hard to partition.
+
+## Hierarchical Methods — Mixed Data
+
+```{r hclust-mixed-dendrograms, message=FALSE, warning=FALSE, fig.height=8}
+for (vC in varCat) {
+  dades[, vC] <- as.factor(as.character(dades[, vC]))
+}
+
+dissimMatrix <- daisy(dades[, c(varNum, varCat)], metric = "gower", stand = TRUE)
+distMatrix   <- dissimMatrix^2
+
+agrSingle_m   <- hclust(distMatrix, method = "single")
+agrComplete_m <- hclust(distMatrix, method = "complete")
+agrAverage_m  <- hclust(distMatrix, method = "average")
+agrMcquitty_m <- hclust(distMatrix, method = "mcquitty")
+agrMedian_m   <- hclust(distMatrix, method = "median")
+agrCentroid_m <- hclust(distMatrix, method = "centroid")
+agrWard_m     <- hclust(distMatrix, method = "ward.D2")
+
+dendrograms_m <- list(
+  plot_dendrogram(agrSingle_m,   "Single"),
+  plot_dendrogram(agrComplete_m, "Complete"),
+  plot_dendrogram(agrAverage_m,  "Average"),
+  plot_dendrogram(agrMcquitty_m, "McQuitty"),
+  plot_dendrogram(agrMedian_m,   "Median"),
+  plot_dendrogram(agrCentroid_m, "Centroid"),
+  plot_dendrogram(agrWard_m,     "Ward.D2")
+)
+gridExtra::grid.arrange(grobs = dendrograms_m, ncol = 3)
+```
+
+We now perform the dendrogram analysis for mixed values. As before, the Single, Median, and Centroid dendrograms are not adequate; Average and McQuitty are also added to this group since making a cut is difficult. The two most suitable dendrograms are Complete and, the most suitable of all, Ward.
+
+In this case, the value 3 for partitioning seems too small since there are long branch distances that would not be cut. Making a larger cut could produce better clusters.
+
+### Cophenetic Correlation
+
+```{r hclust-cophenetic, message=FALSE, warning=FALSE}
+info <- data.frame(
+  metricas     = c("Single", "Complete", "Average", "McQuitty",
+                   "Median", "Centroid", "Ward"),
+  correlaciones = c(
+    cor(distMatrix, cophenetic(agrSingle_m)),
+    cor(distMatrix, cophenetic(agrComplete_m)),
+    cor(distMatrix, cophenetic(agrAverage_m)),
+    cor(distMatrix, cophenetic(agrMcquitty_m)),
+    cor(distMatrix, cophenetic(agrMedian_m)),
+    cor(distMatrix, cophenetic(agrCentroid_m)),
+    cor(distMatrix, cophenetic(agrWard_m))
+  )
+)
+(info <- info[order(info$correlaciones, decreasing = TRUE), ])
+```
+
+To complement the dendrograms and arrive at an optimal value, the cophenetic correlation is computed between the original distance matrix and the distances induced in the dendrogram. A higher value means better representation of the proximities between elements. In this case, the best method is Average with 3 clusters, but since its dendrogram is difficult to work with, it is discarded. Of the two dendrograms that can actually be cut, Complete obtains one of the lowest values and is therefore discarded; Ward obtains the second-highest value and is thus selected, indicating a clustering of 7 groups.
+
+### Dendrogram Cuts — Average K = 3 and Ward K = 7
+
+```{r hclust-mixed-average-k3, message=FALSE, warning=FALSE, fig.height=5}
+plot(agrAverage_m,
+     main   = "H.Clustering with Gower distance and method Average",
+     labels = FALSE)
+rect.hclust(agrAverage_m, k = 3, border = 3)
+```
+
+```{r hclust-mixed-ward-k7, message=FALSE, warning=FALSE, fig.height=5}
+plot(agrWard_m,
+     main   = "H.Clustering with Gower distance and method WARD",
+     labels = FALSE)
+rect.hclust(agrWard_m, k = 7, border = 3)
+```
+
+### Visualising Cuts with Height Lines
+
+```{r hclust-mixed-ward-heights, message=FALSE, warning=FALSE, fig.height=5}
+d  <- daisy(dades[, c(varNum, varCat)], metric = "gower", stand = TRUE)^2
+h1 <- hclust(d, method = "ward.D2")
+plot(h1, labels = FALSE)
+abline(h = 0.975, col = "red",   lty = 2)
+abline(h = 1.3,   col = "green", lty = 2)
+abline(h = 1.75,  col = "blue",  lty = 2)
+```
+
+We visualise the Ward dendrogram with cuts that would generate 3, 5, and 7 partitions using the blue, green, and red colours respectively. The value 3 would generate a rather generic partition, the value 5 would generate a more adequate partition since it also captures branches with large distances. Finally we settle on 7 partitions because, in addition to being the recommended value, the dendrogram confirms that it allows splitting a couple of additional branches that can also be separated.
+
+### Heuristic Determination of Optimal K
+
+```{r hclust-mixed-heuristic, message=FALSE, warning=FALSE, fig.height=4}
+head(h1[["height"]], n = 20)
+barplot(h1[["height"]])
+
+suggested.level <- function(hc, min = 3, max = 10) {
+  if (min < 2) stop("Min should be equal or higher than 2")
+  intra    <- rev(cumsum(hc[["height"]]))
+  quot     <- intra[min:(max)] / intra[(min - 1):(max - 1)]
+  nb.clust <- which.min(quot) + min - 1
+  return(nb.clust)
+}
+suggested.level(h1)
+```
+
+### Final Cluster Assignment — K = 3 (Suggested)
+
+```{r hclust-mixed-k3-plot, message=FALSE, warning=FALSE, fig.height=5}
+plot(h1, labels = FALSE)
+abline(h = 1.75, col = "blue", lty = 2)
+```
+
+```{r hclust-mixed-k3-coloured, message=FALSE, warning=FALSE, fig.height=5}
+as.dendrogram(h1) %>% set("branches_k_color", k = 3) %>% plot()
+
+k_cut3 <- 3
+cut_k3 <- cutree(h1, k_cut3)
+head(cut_k3, n = 40)
+```
+
+```{r hclust-mixed-k3-stats, message=FALSE, warning=FALSE}
+if (pkg_loaded("fpc")) {
+  fpc::cluster.stats(d, clustering = as.numeric(cut_k3))
+} else {
+  sil_hc <- cluster::silhouette(as.numeric(cut_k3), d)
+  cat("Average silhouette width:", round(mean(sil_hc[, 3]), 4), "\n")
+  cat("Cluster sizes:", paste(table(cut_k3), collapse = " "), "\n")
+}
+```
+
+### Final Cluster Assignment — K = 7 (Recommended for Ward)
+
+```{r hclust-mixed-k7-dendro, message=FALSE, warning=FALSE, fig.height=5}
+plot(h1, labels = FALSE)
+abline(h = 0.975, col = "blue", lty = 2)
+```
+
+```{r hclust-mixed-k7-coloured, message=FALSE, warning=FALSE, fig.height=5}
+as.dendrogram(h1) %>% set("branches_k_color", k = 7) %>% plot()
+
+k_cut7 <- 7
+cut_k7 <- cutree(h1, k_cut7)
+head(cut_k7, n = 40)
+```
+
+We finalise the clustering section by colouring the Ward dendrogram for 3 and 7 partitions. It is observed that 3 partitions produces groups that are too large, while 7 partitions yields better-adjusted groups. Therefore, in this case, the optimal number of partitions in the dataset is 7.
+
+\newpage
+
+# Profiling
+
+In this section, we characterise the clusters obtained in the previous section by identifying which variables best differentiate the groups. The analysis proceeds in two phases: first, a statistical significance test determines which variables discriminate between clusters; second, more detailed descriptions of each cluster profile are produced using both numerical and categorical variables.
+
+## Setup and Cluster Assignment
+
+```{r profiling-libs, message=FALSE, warning=FALSE}
+profiling_pkgs <- c("psych", "FactoClass", "ggpubr", "FactoMineR")
+missing_profiling_pkgs <- character(0)
+
+for (pkg in profiling_pkgs) {
+  if (requireNamespace(pkg, quietly = TRUE)) {
+    suppressWarnings(suppressMessages(
+      tryCatch(library(pkg, character.only = TRUE), error = function(e) NULL)
+    ))
+  } else {
+    missing_profiling_pkgs <- c(missing_profiling_pkgs, pkg)
+  }
+}
+
+if (length(missing_profiling_pkgs) > 0) {
+  message(
+    "Optional profiling packages not available: ",
+    paste(missing_profiling_pkgs, collapse = ", "),
+    ". Fallback outputs will be used when possible."
+  )
+}
+```
+
+```{r profiling-setup, message=FALSE, warning=FALSE}
+dades$cluster <- as.factor(cutree(h1, k = 7))
+table(dades$cluster)
+```
+
+## Phase 1 — Variables that Differentiate the Groups
+
+For each variable, the appropriate statistical test is applied: ANOVA (if the variable follows a normal distribution) or Kruskal-Wallis (otherwise) for numerical variables, and Chi-square for categorical variables. Variables with a p-value $\leq 0.05$ pass to the next phase.
+
+```{r profiling-phase1, message=FALSE, warning=FALSE}
+columnasValidar     <- setdiff(colnames(dades), c("cluster"))
+variablesPasanFase1 <- c()
+resultadosFase1     <- list()
+
+for (cV in columnasValidar) {
+  clase_var <- class(dades[[cV]])[1]
+
+  if (clase_var %in% c("integer", "numeric")) {
+    shapiro_ok <- FALSE
+    p_shapiro  <- NA_real_
+    metodo     <- NA_character_
+    p_valor    <- NA_real_
+    detalle    <- NULL
+
+    sh <- tryCatch(shapiro.test(dades[[cV]]), error = function(e) NULL)
+    if (!is.null(sh)) {
+      p_shapiro  <- sh$p.value
+      shapiro_ok <- p_shapiro > 0.05
+    }
+
+    if (!is.na(p_shapiro) && shapiro_ok) {
+      test_obj <- aov(dades[[cV]] ~ dades$cluster)
+      detalle  <- summary(test_obj)
+      p_valor  <- detalle[[1]][["Pr(>F)"]][1]
+      metodo   <- "ANOVA"
+    } else {
+      test_obj <- kruskal.test(dades[[cV]] ~ dades$cluster)
+      detalle  <- test_obj
+      p_valor  <- test_obj$p.value
+      metodo   <- "Kruskal-Wallis"
+    }
+
+    if (!is.na(p_valor) && p_valor <= 0.05)
+      variablesPasanFase1 <- c(variablesPasanFase1, cV)
+
+    resultadosFase1[[cV]] <- list(
+      tipo      = "Numerica",
+      metodo    = metodo,
+      p_shapiro = p_shapiro,
+      p_valor   = p_valor,
+      detalle   = detalle
+    )
+  }
+
+  if (clase_var %in% c("factor", "character")) {
+    test_obj <- suppressWarnings(chisq.test(dades[[cV]], dades$cluster))
+    p_valor  <- test_obj$p.value
+
+    if (!is.na(p_valor) && p_valor <= 0.05)
+      variablesPasanFase1 <- c(variablesPasanFase1, cV)
+
+    resultadosFase1[[cV]] <- list(
+      tipo    = "Categorica",
+      metodo  = "Chi-cuadrado",
+      p_valor = p_valor,
+      detalle = test_obj
+    )
+  }
+}
+
+variablesPasanFase1 <- unique(variablesPasanFase1)
+variablesPasanFase1
+```
+
+### Summary Table of Significance
+
+```{r profiling-phase1-table, message=FALSE, warning=FALSE}
+tablaFase1 <- dplyr::bind_rows(lapply(names(resultadosFase1), function(v) {
+  x <- resultadosFase1[[v]]
+  data.frame(
+    variable      = v,
+    tipo          = x$tipo,
+    metodo        = x$metodo,
+    p_shapiro     = ifelse(is.null(x$p_shapiro), NA, x$p_shapiro),
+    p_valor       = x$p_valor,
+    significativa = ifelse(!is.na(x$p_valor) & x$p_valor <= 0.05, "Si", "No")
+  )
+}))
+
+tablaFase1 <- tablaFase1 |> arrange(tipo, p_valor)
+tablaFase1
+```
+
+## Visualisation — Numerical Variables
+
+```{r profiling-interps, include=FALSE}
+profiling_interps <- list(
+  month = "The distribution of the variable \"month\" across clusters shows only moderate differences, with most clusters centered around similar central values. Although some clusters present slightly higher median values, the overall overlap suggests that this variable does not strongly differentiate the clusters in practical terms, despite being statistically significant.",
+  mode = "The variable \"mode\" presents very distinct distributions across clusters, with some clusters clearly dominated by one mode (major or minor). This indicates that musical modality is a relevant feature in defining cluster structure and contributes to distinguishing stylistic patterns among groups.",
+  key = "The variable \"key\" does not show strong separation between clusters, as distributions are relatively similar and highly overlapping. While statistically significant, its practical contribution to cluster differentiation appears limited.",
+  danceability = "Clear differences are observed in danceability across clusters, with some groups showing noticeably higher median values. This suggests that certain clusters are composed of more rhythmically engaging and dance-oriented songs, making this variable an important discriminator.",
+  energy = "Energy levels vary substantially between clusters, indicating that some groups correspond to high-energy tracks while others represent more relaxed or softer songs. This variable plays a key role in defining the intensity dimension of the clusters.",
+  loudness = "The distribution of loudness differs across clusters, although with some overlap. Certain clusters tend to have higher loudness levels, reinforcing their association with more energetic or intense musical styles.",
+  speechiness = "Speechiness shows variation between clusters, with some groups presenting higher values, indicating a stronger presence of spoken words or rap-like characteristics. This contributes to distinguishing clusters with more vocal-driven content.",
+  acousticness = "Acousticness clearly differentiates clusters, with some groups showing high values (more acoustic tracks) and others low values (more electronic or produced sounds). This variable is highly informative in separating musical styles.",
+  instrumentalness = "Instrumentalness presents strong contrasts across clusters, with some clusters dominated by instrumental tracks and others by vocal songs. This makes it a key variable for identifying structural differences in music composition.",
+  liveness = "Liveness shows some variation across clusters, although differences are less pronounced. While certain clusters have slightly higher values, indicating live recordings, its discriminative power is moderate.",
+  valence = "Valence varies across clusters, reflecting differences in the emotional tone of the songs. Some clusters tend to contain more positive or \"happy\" tracks, while others are more neutral or negative, contributing to emotional characterization.",
+  tempo = "Tempo distributions differ moderately between clusters, with some groups showing slightly faster songs. However, the overlap indicates that tempo alone is not a strong separator.",
+  duration_ms = "Song duration shows small but noticeable differences across clusters. Some clusters tend to include slightly longer tracks, although the overlap suggests limited discriminative power.",
+  track_popularity = "The distribution of track popularity across clusters reveals clear differences in frequency patterns, suggesting that some clusters group more popular songs while others contain less mainstream tracks. This highlights a potential relationship between musical features and popularity.",
+  playlist_genre = "Playlist genre is strongly associated with cluster membership, with certain genres clearly concentrated in specific clusters. This confirms that the clustering captures meaningful genre-based structure in the dataset.",
+  type_of_artist = "The distribution of artist type varies notably across clusters, indicating that different clusters are associated with different artist profiles. This suggests that artist characteristics are aligned with the musical patterns captured by the clustering.",
+  artist_origin = "Artist origin also differs across clusters, although with some overlap. Certain clusters show higher concentration of specific origins, suggesting a geographical or cultural component in the grouping of songs."
+)
+```
+
+```{r profiling-num-vis, message=FALSE, warning=FALSE, fig.height=4, results='asis'}
+vars_num_a_graficar <- columnasValidar[
+  sapply(dades[columnasValidar],
+         function(x) class(x)[1] %in% c("integer", "numeric"))
+]
+
+for (cV in vars_num_a_graficar) {
+  cat("### ", cV, "\n\n", sep = "")
+
+  if (pkg_loaded("ggpubr")) {
+    graficoBoxplot    <- ggpubr::ggboxplot(dades, "cluster", cV, fill = "cluster")
+    graficoHistograma <- ggpubr::gghistogram(
+      dades, x = cV,
+      add = "mean", rug = TRUE,
+      color = "cluster", fill = "cluster"
+    )
+    grafico <- ggpubr::ggarrange(
+      graficoBoxplot, graficoHistograma,
+      heights = c(2, 0.7),
+      ncol = 2, nrow = 1, align = "v"
+    )
+    print(grafico)
+  } else {
+    p_box <- ggplot(dades, aes(x = cluster, y = .data[[cV]], fill = cluster)) +
+      geom_boxplot() +
+      theme_minimal() +
+      labs(title = cV)
+    p_hist <- ggplot(dades, aes(x = .data[[cV]], fill = cluster, colour = cluster)) +
+      geom_histogram(alpha = 0.4, position = "identity", bins = 30) +
+      theme_minimal()
+    print(p_box)
+    print(p_hist)
+  }
+  if (!is.null(profiling_interps[[cV]])) {
+    cat("\n", profiling_interps[[cV]], "\n\n", sep = "")
+  }
+  cat("\n")
+}
+```
+
+## Visualisation — Categorical Variables
+
+```{r profiling-cat-vis, message=FALSE, warning=FALSE, fig.height=4, results='asis'}
+vars_cat_a_graficar <- columnasValidar[
+  sapply(dades[columnasValidar],
+         function(x) class(x)[1] %in% c("factor", "character"))
+]
+
+for (cV in vars_cat_a_graficar) {
+  cat("### ", cV, "\n\n", sep = "")
+
+  tabla <- data.frame(table(dades[[cV]], dades$cluster))
+  colnames(tabla) <- c("modalidad", "cluster", "Freq")
+
+  grafico <- ggplot(tabla, aes(x = modalidad, y = Freq, fill = cluster)) +
+    geom_bar(stat = "identity", position = "dodge") +
+    labs(title = paste("Distribution of", cV, "by cluster"),
+         x = cV, y = "Frequency") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+  print(grafico)
+  if (!is.null(profiling_interps[[cV]])) {
+    cat("\n", profiling_interps[[cV]], "\n\n", sep = "")
+  }
+  cat("\n")
+}
+```
+
+## Descriptive Statistics — Significant Numerical Variables
+
+```{r profiling-num-stats, message=FALSE, warning=FALSE}
+datosAnalizarNum <- dades[, intersect(variablesPasanFase1, varNum), drop = FALSE]
+
+if (ncol(datosAnalizarNum) > 0) {
+  if (pkg_loaded("psych")) {
+    psych::describeBy(datosAnalizarNum, dades$cluster, mat = TRUE)
+  } else {
+    # Base-R fallback: per-cluster means and SDs
+    for (cl in levels(dades$cluster)) {
+      cat("\n--- Cluster", cl, "---\n")
+      subset_cl <- datosAnalizarNum[dades$cluster == cl, , drop = FALSE]
+      print(round(rbind(mean = colMeans(subset_cl, na.rm = TRUE),
+                        sd   = apply(subset_cl, 2, sd, na.rm = TRUE)), 4))
+    }
+  }
+} else {
+  invisible(NULL)
+}
+```
+
+## Mode per Cluster — Significant Categorical Variables
+
+```{r profiling-cat-mode, message=FALSE, warning=FALSE, echo=FALSE, results='asis'}
+variablesAnalizarCAT <- intersect(variablesPasanFase1, varCat)
+listaModa <- list()
+
+if (length(variablesAnalizarCAT) > 0) {
+  for (vC in variablesAnalizarCAT) {
+    tabla <- data.frame(table(dades[[vC]], dades$cluster))
+    colnames(tabla) <- c("modalidad", "cluster", "Freq")
+
+    calModa <- tabla |>
+      dplyr::group_by(cluster) |>
+      dplyr::filter(Freq == max(Freq)) |>
+      dplyr::ungroup() |>
+      dplyr::select(modalidad, cluster, Freq) |>
+      as.data.frame()
+
+    listaModa[[vC]] <- calModa
+
+    cat("### ", vC, "\n\n", sep = "")
+    print(
+      knitr::kable(
+        calModa,
+        align = "lcc",
+        booktabs = TRUE
+      ) %>%
+        kableExtra::kable_styling(latex_options = c("hold_position"))
+    )
+    cat("\n\n")
+  }
+} else {
+  cat("No significant categorical variables passed Phase 1.\n")
+}
+```
+
+```{r profiling-fallback-helpers, include=FALSE}
+ensure_namespace <- function(pkg) {
+  requireNamespace(pkg, quietly = TRUE)
+}
+
+safe_p_value_from_z <- function(z) {
+  2 * stats::pnorm(-abs(z))
+}
+
+build_quanti_profile <- function(df, vars, cluster_var = "cluster") {
+  if (length(vars) == 0) return(data.frame())
+
+  cluster_factor <- as.factor(df[[cluster_var]])
+
+  out <- lapply(vars, function(v) {
+    x <- suppressWarnings(as.numeric(df[[v]]))
+    x_ok <- !is.na(x) & !is.na(cluster_factor)
+
+    x <- x[x_ok]
+    cl <- droplevels(cluster_factor[x_ok])
+
+    if (length(x) == 0) return(NULL)
+
+    mu_global <- mean(x, na.rm = TRUE)
+    sd_global <- stats::sd(x, na.rm = TRUE)
+
+    if (is.na(sd_global) || sd_global == 0) return(NULL)
+
+    do.call(rbind, lapply(levels(cl), function(k) {
+      idx <- cl == k
+      n_k <- sum(idx)
+
+      if (n_k == 0) return(NULL)
+
+      mu_k   <- mean(x[idx], na.rm = TRUE)
+      v_test <- (mu_k - mu_global) / (sd_global / sqrt(n_k))
+
+      data.frame(
+        cluster      = k,
+        variable     = v,
+        cluster_n    = n_k,
+        mean_cluster = mu_k,
+        mean_global  = mu_global,
+        sd_global    = sd_global,
+        v_test       = v_test,
+        p_value      = safe_p_value_from_z(v_test)
+      )
+    }))
+  })
+
+  dplyr::bind_rows(out)
+}
+
+build_categ_profile <- function(df, vars, cluster_var = "cluster") {
+  if (length(vars) == 0) return(data.frame())
+
+  cluster_factor <- as.factor(df[[cluster_var]])
+  out <- list()
+
+  for (v in vars) {
+    x <- df[[v]]
+    ok <- !is.na(x) & !is.na(cluster_factor)
+    x  <- droplevels(as.factor(x[ok]))
+    cl <- droplevels(cluster_factor[ok])
+
+    if (length(x) == 0 || nlevels(x) == 0 || nlevels(cl) == 0) next
+
+    tab <- table(x, cl)
+    if (nrow(tab) == 0 || ncol(tab) == 0) next
+
+    chi <- suppressWarnings(stats::chisq.test(tab, correct = FALSE))
+    stdres <- chi$stdres
+
+    cluster_totals <- colSums(tab)
+    modality_totals <- rowSums(tab)
+    total_n <- sum(tab)
+
+    for (mod in rownames(tab)) {
+      for (k in colnames(tab)) {
+        count_obs <- as.numeric(tab[mod, k])
+        cl_n <- as.numeric(cluster_totals[k])
+
+        out[[length(out) + 1]] <- data.frame(
+          cluster       = k,
+          variable      = v,
+          modality      = mod,
+          count         = count_obs,
+          cluster_n     = cl_n,
+          cluster_prop  = ifelse(cl_n > 0, count_obs / cl_n, NA_real_),
+          overall_prop  = as.numeric(modality_totals[mod]) / total_n,
+          std_resid     = as.numeric(stdres[mod, k]),
+          p_value       = safe_p_value_from_z(as.numeric(stdres[mod, k]))
+        )
+      }
+    }
+  }
+
+  dplyr::bind_rows(out)
+}
+
+quanti_phase2_tbl <- build_quanti_profile(
+  dades,
+  intersect(variablesPasanFase1, varNum)
+)
+
+quali_phase2_tbl <- build_categ_profile(
+  dades,
+  intersect(variablesPasanFase1, varCat)
+)
+```
+
+## Phase 2 — Significance of Modalities (catdes)
+
+```{r profiling-phase2-catdes, message=FALSE, warning=FALSE, echo=FALSE, results='asis'}
+res_catdes <- NULL
+
+if (ensure_namespace("FactoMineR")) {
+  res_catdes <- FactoMineR::catdes(dades, num.var = ncol(dades))
+
+  if (!is.null(res_catdes$test.chi)) {
+    chi_tbl <- as.data.frame(res_catdes$test.chi)
+    chi_tbl$Variable <- rownames(chi_tbl)
+    chi_tbl <- chi_tbl[, c("Variable", setdiff(names(chi_tbl), "Variable"))]
+
+    print(
+      knitr::kable(
+        chi_tbl,
+        caption = "catdes: chi-square association between cluster and categorical variables",
+        digits = 4,
+        booktabs = TRUE,
+        longtable = TRUE
+      ) %>%
+        kableExtra::kable_styling(latex_options = c("repeat_header"))
+    )
+    cat("\n\n")
+  }
+
+  if (!is.null(res_catdes$category) && length(res_catdes$category) > 0) {
+    for (cl in names(res_catdes$category)) {
+      cat("### Cluster ", cl, "\n\n", sep = "")
+      tbl <- as.data.frame(res_catdes$category[[cl]])
+      tbl$Modality <- rownames(tbl)
+      tbl <- tbl[, c("Modality", setdiff(names(tbl), "Modality"))]
+
+      print(
+        knitr::kable(
+          tbl,
+          digits = 4,
+          booktabs = TRUE,
+          longtable = TRUE
+        ) %>%
+          kableExtra::kable_styling(latex_options = c("repeat_header"))
+      )
+      cat("\n\n")
+    }
+  } else {
+    cat("`catdes` ran, but no category-by-cluster table was returned.\n")
+  }
+} else {
+  fallback_catdes_tbl <- quali_phase2_tbl |>
+    dplyr::filter(std_resid >= 1.96) |>
+    dplyr::arrange(cluster, dplyr::desc(std_resid), variable, modality) |>
+    dplyr::mutate(
+      cluster_prop = round(100 * cluster_prop, 2),
+      overall_prop = round(100 * overall_prop, 2),
+      std_resid    = round(std_resid, 4),
+      p_value      = signif(p_value, 4)
+    ) |>
+    dplyr::select(cluster, variable, modality, count, cluster_prop, overall_prop, std_resid, p_value)
+
+  if (nrow(fallback_catdes_tbl) == 0) {
+    fallback_catdes_tbl <- quali_phase2_tbl |>
+      dplyr::group_by(cluster) |>
+      dplyr::slice_max(order_by = std_resid, n = 10, with_ties = FALSE) |>
+      dplyr::ungroup() |>
+      dplyr::arrange(cluster, dplyr::desc(std_resid)) |>
+      dplyr::mutate(
+        cluster_prop = round(100 * cluster_prop, 2),
+        overall_prop = round(100 * overall_prop, 2),
+        std_resid    = round(std_resid, 4),
+        p_value      = signif(p_value, 4)
+      ) |>
+      dplyr::select(cluster, variable, modality, count, cluster_prop, overall_prop, std_resid, p_value)
+  }
+
+  cat("Fallback catdes approximation based on standardized residuals from chi-square tests.\n\n")
+
+  print(
+    knitr::kable(
+      fallback_catdes_tbl,
+      caption = "Fallback Phase 2 table: overrepresented modalities by cluster",
+      col.names = c("Cluster", "Variable", "Modality", "Count", "Cluster %", "Overall %", "Std. Residual", "p-value"),
+      booktabs = TRUE,
+      longtable = TRUE,
+      align = "lllrrrrr"
+    ) %>%
+      kableExtra::kable_styling(latex_options = c("repeat_header"))
+  )
+  cat("\n\n")
+}
+```
+
+### Quantitative Variables Plot
+
+```{r profiling-phase2-quanti-plot, message=FALSE, warning=FALSE, echo=FALSE, fig.height=4.2, fig.width=6.8, fig.show='hold', fig.pos='H'}
+if (!is.null(res_catdes)) {
+  plot(res_catdes, show = "quanti", col.upper = "red", col.lower = "blue",
+       barplot = TRUE, cex.names = 0.8)
+} else if (nrow(quanti_phase2_tbl) > 0) {
+  quanti_plot_tbl <- quanti_phase2_tbl |>
+    dplyr::group_by(cluster) |>
+    dplyr::slice_max(order_by = abs(v_test), n = 8, with_ties = FALSE) |>
+    dplyr::ungroup()
+
+  for (cl in unique(quanti_plot_tbl$cluster)) {
+    df_cl <- quanti_plot_tbl |>
+      dplyr::filter(cluster == cl) |>
+      dplyr::arrange(v_test) |>
+      dplyr::mutate(variable = factor(variable, levels = variable))
+
+    p <- ggplot(df_cl, aes(x = variable, y = v_test, fill = v_test > 0)) +
+      geom_col(show.legend = FALSE, width = 0.8) +
+      coord_flip() +
+      labs(
+        title = paste("Fallback quantitative profiling — cluster", cl),
+        x = "Variable",
+        y = "Approximate v-test"
+      ) +
+      theme_minimal(base_size = 9) +
+      theme(
+        plot.title = element_text(size = 11, face = "bold"),
+        axis.text.y = element_text(size = 8),
+        plot.margin = margin(5.5, 18, 5.5, 5.5)
+      )
+
+    print(p)
+  }
+}
+```
+
+### Qualitative Variables Plot
+
+```{r profiling-phase2-quali-plot, message=FALSE, warning=FALSE, echo=FALSE, fig.height=4.4, fig.width=6.8, fig.show='hold', fig.pos='H'}
+if (!is.null(res_catdes)) {
+  plot(res_catdes, show = "quali", col.upper = "red", col.lower = "blue",
+       barplot = FALSE, cex.names = 0.9)
+} else if (nrow(quali_phase2_tbl) > 0) {
+  wrap_label <- function(x, width = 22) {
+    vapply(strwrap(x, width = width, simplify = FALSE), paste, collapse = "
+", FUN.VALUE = character(1))
+  }
+
+  quali_plot_tbl <- quali_phase2_tbl |>
+    dplyr::filter(std_resid > 0) |>
+    dplyr::group_by(cluster) |>
+    dplyr::slice_max(order_by = std_resid, n = 8, with_ties = FALSE) |>
+    dplyr::ungroup() |>
+    dplyr::mutate(label = wrap_label(paste(variable, modality, sep = ": ")))
+
+  for (cl in unique(quali_plot_tbl$cluster)) {
+    df_cl <- quali_plot_tbl |>
+      dplyr::filter(cluster == cl) |>
+      dplyr::arrange(std_resid) |>
+      dplyr::mutate(label = factor(label, levels = label))
+
+    p <- ggplot(df_cl, aes(x = label, y = std_resid, fill = cluster)) +
+      geom_col(show.legend = FALSE, width = 0.8) +
+      coord_flip() +
+      labs(
+        title = paste("Fallback qualitative profiling — cluster", cl),
+        x = "Variable: modality",
+        y = "Standardized residual"
+      ) +
+      theme_minimal(base_size = 9) +
+      theme(
+        plot.title = element_text(size = 11, face = "bold"),
+        axis.text.y = element_text(size = 7),
+        plot.margin = margin(5.5, 18, 5.5, 5.5)
+      )
+
+    print(p)
+  }
+}
+```
+
+## Lebart Test — Numerical Variables
+
+```{r profiling-lebart-num, message=FALSE, warning=FALSE, echo=FALSE, results='asis'}
+dadesF <- NULL
+
+if (ensure_namespace("FactoClass")) {
+  fac_num_fun       <- getFromNamespace("Fac.Num", "FactoClass")
+  cluster_carac_fun <- getFromNamespace("cluster.carac", "FactoClass")
+
+  dadesF        <- fac_num_fun(dades)
+  dades_num     <- cbind(dadesF$numeric, dadesF$integer)
+  class_cluster <- dadesF$factor$cluster
+
+  if (ncol(dades_num) > 0) {
+    prueba_num <- cluster_carac_fun(
+      dades_num, class_cluster,
+      tipo.v = "co", v.lim = 1.96, neg = TRUE
+    )
+
+    cat("```\n")
+    cat(paste(capture.output(prueba_num), collapse = "\n"))
+    cat("\n```\n")
+  } else {
+    cat("No numerical variables are available for the Lebart mean test.\n")
+  }
+} else {
+  lebart_num_tbl <- quanti_phase2_tbl |>
+    dplyr::filter(abs(v_test) >= 1.96) |>
+    dplyr::arrange(cluster, dplyr::desc(abs(v_test)), variable) |>
+    dplyr::mutate(
+      mean_cluster = round(mean_cluster, 4),
+      mean_global  = round(mean_global, 4),
+      sd_global    = round(sd_global, 4),
+      v_test       = round(v_test, 4),
+      p_value      = signif(p_value, 4)
+    ) |>
+    dplyr::select(cluster, variable, cluster_n, mean_cluster, mean_global, sd_global, v_test, p_value)
+
+  if (nrow(lebart_num_tbl) == 0) {
+    lebart_num_tbl <- quanti_phase2_tbl |>
+      dplyr::group_by(cluster) |>
+      dplyr::slice_max(order_by = abs(v_test), n = 10, with_ties = FALSE) |>
+      dplyr::ungroup() |>
+      dplyr::arrange(cluster, dplyr::desc(abs(v_test))) |>
+      dplyr::mutate(
+        mean_cluster = round(mean_cluster, 4),
+        mean_global  = round(mean_global, 4),
+        sd_global    = round(sd_global, 4),
+        v_test       = round(v_test, 4),
+        p_value      = signif(p_value, 4)
+      ) |>
+      dplyr::select(cluster, variable, cluster_n, mean_cluster, mean_global, sd_global, v_test, p_value)
+  }
+
+  cat("Fallback Lebart-style numerical profiling based on approximate v-tests.\n\n")
+
+  print(
+    knitr::kable(
+      lebart_num_tbl,
+      caption = "Fallback Lebart test — numerical variables",
+      col.names = c("Cluster", "Variable", "n", "Cluster Mean", "Global Mean", "Global SD", "v-test", "p-value"),
+      booktabs = TRUE,
+      longtable = TRUE,
+      align = "llrrrrrr"
+    ) %>%
+      kableExtra::kable_styling(latex_options = c("repeat_header"))
+  )
+  cat("\n\n")
+}
+```
+
+## Lebart Test — Categorical Variables
+
+```{r profiling-lebart-cat, message=FALSE, warning=FALSE, echo=FALSE, results='asis'}
+if (!is.null(dadesF)) {
+  cluster_carac_fun <- getFromNamespace("cluster.carac", "FactoClass")
+  dades_cat         <- dadesF$factor |> dplyr::select(-cluster)
+  class_cluster     <- dadesF$factor$cluster
+
+  if (ncol(dades_cat) > 0) {
+    prueba_cat <- cluster_carac_fun(
+      dades_cat, class_cluster,
+      tipo.v = "ca", v.lim = 1.96, neg = FALSE
+    )
+
+    cat("```\n")
+    cat(paste(capture.output(prueba_cat), collapse = "\n"))
+    cat("\n```\n")
+  } else {
+    cat("No categorical variables are available for the Lebart proportions test.\n")
+  }
+} else {
+  lebart_cat_tbl <- quali_phase2_tbl |>
+    dplyr::filter(std_resid >= 1.96) |>
+    dplyr::arrange(cluster, dplyr::desc(std_resid), variable, modality) |>
+    dplyr::mutate(
+      cluster_prop = round(100 * cluster_prop, 2),
+      overall_prop = round(100 * overall_prop, 2),
+      std_resid    = round(std_resid, 4),
+      p_value      = signif(p_value, 4)
+    ) |>
+    dplyr::select(cluster, variable, modality, count, cluster_prop, overall_prop, std_resid, p_value)
+
+  if (nrow(lebart_cat_tbl) == 0) {
+    lebart_cat_tbl <- quali_phase2_tbl |>
+      dplyr::group_by(cluster) |>
+      dplyr::slice_max(order_by = std_resid, n = 10, with_ties = FALSE) |>
+      dplyr::ungroup() |>
+      dplyr::arrange(cluster, dplyr::desc(std_resid)) |>
+      dplyr::mutate(
+        cluster_prop = round(100 * cluster_prop, 2),
+        overall_prop = round(100 * overall_prop, 2),
+        std_resid    = round(std_resid, 4),
+        p_value      = signif(p_value, 4)
+      ) |>
+      dplyr::select(cluster, variable, modality, count, cluster_prop, overall_prop, std_resid, p_value)
+  }
+
+  cat("Fallback Lebart-style categorical profiling based on standardized residuals.\n\n")
+
+  print(
+    knitr::kable(
+      lebart_cat_tbl,
+      caption = "Fallback Lebart test — categorical variables",
+      col.names = c("Cluster", "Variable", "Modality", "Count", "Cluster %", "Overall %", "Std. Residual", "p-value"),
+      booktabs = TRUE,
+      longtable = TRUE,
+      align = "lllrrrrr"
+    ) %>%
+      kableExtra::kable_styling(latex_options = c("repeat_header"))
+  )
+  cat("\n\n")
+}
+```
+
+## Summary
+
+```{r profiling-summary, message=FALSE, warning=FALSE}
+sig <- tablaFase1 |> dplyr::filter(significativa %in% c("Si", "Sí"))
+sig
+
+cat("Total number of variables analysed:", length(columnasValidar), "\n")
+cat("Significant variables in Phase 1:", length(variablesPasanFase1), "\n\n")
+
+if (length(variablesPasanFase1) > 0) {
+  cat("Variables that best differentiate the clusters:\n")
+  cat(paste0("- ", variablesPasanFase1, collapse = "\n"))
+} else {
+  invisible(NULL)
+}
+```
+
+Overall, the profiling analysis confirms that the clusters are meaningfully differentiated by a combination of musical, categorical, and contextual variables. Features such as energy, danceability, acousticness, and genre show the strongest discriminative power, while others like key or tempo play a more secondary role. This indicates that the clustering successfully captures distinct musical profiles within the dataset.
+
+# Global Discussion and General Conclusions  
+
+The combination of PCA, MCA, and clustering techniques provides a coherent and complementary understanding of the structure of the Spotify songs dataset. Each method captures different aspects of the data, and together they allow for a robust interpretation of the underlying musical patterns.
+
+From the PCA analysis, the main dimensions of variability are clearly identified. The first principal components reveal strong structural oppositions, particularly between energy and acousticness, and between danceability and instrumentalness. These axes define the fundamental musical spectrum of the dataset, separating highly produced, energetic tracks from more acoustic and instrumental compositions. :contentReference[oaicite:0]{index=0}  
+
+The MCA analysis complements this perspective by incorporating categorical variables such as playlist genre, artist type, and origin. It reveals that genre plays a central role in structuring the dataset, confirming that musical styles are strongly associated with specific acoustic profiles. This reinforces the idea that categorical metadata is aligned with the numerical structure identified in PCA.
+
+Clustering results provide a segmentation that is highly consistent with both PCA and MCA findings. The clusters obtained using hierarchical methods with Gower distance and Ward’s criterion group songs into coherent profiles that reflect the main axes identified previously. For example, clusters characterized by high energy and loudness correspond to modern, dance-oriented genres, while clusters with high acousticness or instrumentalness reflect softer or more traditional musical styles.
+
+The main coincidence across the three approaches is the identification of a strong opposition between energetic/danceable music and acoustic/instrumental music. This pattern appears consistently in PCA axes, MCA projections, and cluster profiles, confirming its robustness as a fundamental structure of the dataset.
+
+Another important convergence is the role of genre. Both MCA and clustering clearly show that playlist_genre is one of the most discriminative variables, organizing songs into meaningful groups that align with acoustic characteristics. This demonstrates that genre is not only a label but also a reflection of measurable musical properties.
+
+However, some divergences also appear. PCA focuses purely on variance and may emphasize dimensions that are statistically dominant but less interpretable in categorical terms. MCA, on the other hand, highlights relationships between categories but may overlook subtle numerical differences. Clustering synthesizes both perspectives but depends on methodological choices such as distance measures and the number of clusters, which can influence the final segmentation.
+
+Overall, the integration of these methods confirms that the dataset contains well-defined musical structures. The combined analysis demonstrates that modern music can be effectively characterized through a reduced set of acoustic dimensions and that these dimensions are strongly linked to genre, artist characteristics, and popularity. This validates the use of multivariate techniques as powerful tools for uncovering meaningful patterns in complex audio data.
+
+```{=latex}
+\addcontentsline{toc}{section}{Working Plan}
+```

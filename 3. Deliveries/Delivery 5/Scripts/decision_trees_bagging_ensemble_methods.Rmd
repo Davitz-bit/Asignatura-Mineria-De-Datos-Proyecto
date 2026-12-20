@@ -1,0 +1,407 @@
+---
+title: "Sections 16 - Decision Trees, Bagging & Ensemble Methods"
+subtitle: "MD G12 - Q2/2026"
+author:
+  - "David Barranquero"
+  - "Ferran Blanchart"
+  - "Anna Campderros"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 2
+    number_sections: true
+    latex_engine: xelatex
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{float}
+---
+
+```{r setup-ar, include=FALSE}
+knitr::opts_chunk$set(
+  echo    = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.width = 7,
+  fig.height = 4,
+  fig.pos = "H"
+)
+```
+
+```{r packages-ar, include=FALSE}
+# Package management kept light to avoid compilation errors during Knit.
+# In particular, we do NOT load `car`, `caret`, `Epi`, `ResourceSelection` or `ggfortify`,
+# because some of them trigger heavy compiled dependencies such as nloptr/lme4/cmake.
+required_pkgs <- c(
+  "rpart", "rpart.plot", "randomForest", "xgboost", "ROCR", "caret", "ggplot2", "pROC"
+)
+
+load_or_install <- function(pkg) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+  }
+  suppressPackageStartupMessages(
+    library(pkg, character.only = TRUE)
+  )
+}
+
+for (p in required_pkgs) {
+  load_or_install(p)
+}
+```
+
+# Decision Trees, Bagging & Ensemble Methods
+
+## Preparation
+
+The objective of this analysis is to evaluate and compare the predictive capacity of three tree-based methodologies for classifying song popularity (track_popularity). To ensure proper internal validation and avoid overfitting, the original dataset is randomly divided using a 2/3 ratio for the training set and 1/3 for the test set. The random seed is set to 2108 to ensure the exact reproducibility of the results.
+
+```{r load-data-lm, include=FALSE}
+dd <- read.csv("spotify_songs_preprocessed.csv",
+               header = TRUE, stringsAsFactors = FALSE)
+```
+
+```{r prep, include=TRUE}
+dd$track_popularity <-as.factor(dd$track_popularity)
+
+
+set.seed(2108)
+training <- sample(1:nrow(dd), round(2*nrow(dd)/3))
+train_data <- dd[training, ]
+test_data <- dd[-training, ]
+```
+
+## Decision Tree
+
+### Classification tree 
+
+We employed a CART (Classification and Regression Trees) classification algorithm. First, we constructed a fully grown tree by setting the complexity parameter to cp=0, allowing the model to grow without restrictions. Next, we performed an internal 10-fold Cross-Validation procedure to optimize the bias–variance trade-off. Based on the cross-validation results, we selected the optimal cp value that minimized the validation error (xerror) and subsequently pruned the tree to remove redundant nodes.
+
+The following presents the hierarchical structure of the pruned tree, which allows for a direct and sequential interpretation of the logic.
+
+```{r Decision_Tree_Model, echo=FALSE, message=FALSE, warning=FALSE}
+# a. Model and CV
+fit_tree_full <- rpart(track_popularity ~ ., data = train_data, method = "class", cp = 0)
+
+# Find optimal CP for pruning
+best_cp <- fit_tree_full$cptable[which.min(fit_tree_full$cptable[,"xerror"]), "CP"]
+fit_tree <- prune(fit_tree_full, cp = best_cp)
+
+# b. Visualization
+rpart.plot(fit_tree, main="Pruned Decision Tree Structure")
+
+```
+
+The algorithm selects the dominant acoustic predictors in the initial branches. The initial cuts segment the space based on the energy and loudness of the track, descending hierarchically to secondary variables to determine the final verdict ("Popular" or "Not Popular").
+
+The relevance of the predictors is calculated by accumulating the improvements in the split criterion (Gini index) contributed by each variable in the nodes where it participates.
+
+```{r Decision_Tree_Model_c, echo=FALSE, message=FALSE, warning=FALSE}
+# c. Variable Importance
+print("Variable Importance (Decision Tree):")
+print(fit_tree$variable.importance)
+```
+
+According to the console output, the variables with the greatest weight in the tree classification are energy (33.34), loudness (32.47), valence (31.95), and instrumentalness (30.05). This suggests that the commercial success of the track in this simple model is closely linked to the electroacoustic power and musical positivity of the song.
+
+The model's performance is evaluated by applying the decision rules obtained to the independent set of tests.
+
+```{r Decision_Tree_Model_d_conf, echo=FALSE, message=FALSE, warning=FALSE}
+# d. Evaluation Metrics
+pred_tree <- predict(fit_tree, newdata = test_data, type = "class")
+conf_tree <- confusionMatrix(pred_tree, test_data$track_popularity)
+print(conf_tree)
+```
+
+From the confusion matrix, the following indicators are extracted:
+
+- Accuracy: 56.71% (95% Confidence Interval: 52.82%–60.54%).
+- Sensitivity: 66.49%.
+- Specificity: 43.32%.
+
+```{r Decision_Tree_Model_d_roc, echo=FALSE, message=FALSE, warning=FALSE}
+pred_tree_prob <- predict(fit_tree, newdata = test_data, type = "prob")[,2]
+auc_tree <- performance(prediction(pred_tree_prob, test_data$track_popularity), "auc")@y.values[[1]]
+perf_tree <- performance(prediction(pred_tree_prob, test_data$track_popularity), "tpr", "fpr")
+plot(perf_tree, col="blue", main=paste("ROC Curve - Decision Tree | AUC =", round(auc_tree, 3)))
+abline(a=0, b=1, lty=2)
+```
+
+This graph visually confirms that the Decision Tree is not performing well for this problem.
+
+The black dashed line represents pure randomness (that is the equivalent of guessing whether a song will be popular or not randomly). Since our blue line is almost attached to that diagonal, it means that the model performs only slightly better than random guessing.
+
+The tree struggles to distinguish between the two types of songs: if we try to correctly identify more popular songs (moving upward on the graph), the model automatically makes more mistakes by classifying non-popular songs as popular (moving to the right).
+
+In addition, the line has a “step-like” shape rather than a smooth curve because the tree makes very sharp decisions based on a small number of fixed rules, producing abrupt jumps. In conclusion, this graph provides clear evidence of why the Decision Tree falls short and why we needed more advanced models such as Random Forest or XGBoost to achieve more reliable predictions.
+
+The AUC (Area Under the Curve) consolidates the ROC performance into a single scalar. A value of 0.5 indicates no discriminative capacity (equivalent to random guessing), while a value of 1.0 represents perfect classification. The Decision Tree obtains an AUC of `r round(auc_tree, 3)`, confirming its limited ability to rank songs by popularity probability.
+
+```{r Decision_Tree_Model_d_f1, echo=FALSE, message=FALSE, warning=FALSE}
+# F1-Score extraction
+f1_tree <- conf_tree$byClass["F1"]
+print(paste("F1-Score Tree:", round(f1_tree, 4)))
+```
+
+The value obtained in the F1-Score Metric for the positive class ("Non-popular") is 0.6396, representing a balanced harmonic measure.
+
+### Regression tree variant
+
+To complement the classification analysis, a regression variant of the CART algorithm is applied, now targeting the continuous variable danceability — a normalized index between 0 and 1 that measures how suitable a track is for dancing based on tempo, rhythm stability, beat strength, and regularity. The model is trained using the same 2/3–1/3 partition and the same cross-validated pruning procedure (method = "anova"), ensuring methodological consistency with the classification tree.
+
+The pruned regression tree reveals the acoustic variables that best explain rhythmic suitability. The hierarchical splits indicate which features drive danceability the most, allowing a direct reading of the decision logic from root to leaf.
+
+For regression tasks, predictive performance is evaluated through three complementary metrics. The RMSE (Root Mean Squared Error) penalizes large deviations more heavily, the MAE (Mean Absolute Error) provides a more robust measure of average error, and R² indicates the proportion of variance in danceability explained by the model. The scatter plot of predicted versus actual values provides a visual assessment: points aligned along the red diagonal indicate perfect prediction, while dispersion around it reflects the model's residual error.
+
+```{r Decision_Tree_Regresion, echo=FALSE, message=FALSE, warning=FALSE}
+fit_tree_reg_full <- rpart(danceability ~ . - track_popularity, 
+                            data = train_data, 
+                            method = "anova",
+                            cp = 0)
+
+best_cp_reg <- fit_tree_reg_full$cptable[which.min(fit_tree_reg_full$cptable[,"xerror"]), "CP"]
+fit_tree_reg <- prune(fit_tree_reg_full, cp = best_cp_reg)
+
+# visualization
+rpart.plot(fit_tree_reg, main = "Pruned Regression Tree (Target: danceability)")
+
+# Importance
+print("Variable Importance (Regression Tree):")
+print(fit_tree_reg$variable.importance)
+
+# Evaluation
+pred_tree_reg <- predict(fit_tree_reg, newdata = test_data)
+
+rmse_tree_reg <- sqrt(mean((pred_tree_reg - test_data$danceability)^2))
+mae_tree_reg  <- mean(abs(pred_tree_reg - test_data$danceability))
+
+ss_res      <- sum((test_data$danceability - pred_tree_reg)^2)
+ss_tot      <- sum((test_data$danceability - mean(test_data$danceability))^2)
+r2_tree_reg <- 1 - ss_res / ss_tot
+
+print(paste("RMSE:", round(rmse_tree_reg, 4)))
+print(paste("MAE:",  round(mae_tree_reg,  4)))
+print(paste("R²:",   round(r2_tree_reg,  4)))
+
+# Predictions vs Actual Plot
+plot(test_data$danceability, pred_tree_reg,
+     xlab = "Actual Values (danceability)",
+     ylab = "Predicted Values",
+     main = "Regression Tree: Predicted vs Actual",
+     col  = "steelblue", pch = 16)
+abline(a = 0, b = 1, col = "red", lty = 2)
+```
+
+## Random Forest
+
+### Classification tree 
+
+We implemented a Random Forest model, an assembly method based on Bagging. The model trains a total of ntree = 500 trees in parallel. Each tree is constructed from a random sample with replacement drawn from the training set. Additionally, at each node split, the algorithm restricts the evaluated predictors to a fixed random subset of variables, mitigating the correlation between individual trees.
+
+By averaging hundreds of trees, the model computes a more robust global importance metric based on the Mean Decrease Accuracy and the Mean Decrease Gini impurity.
+
+```{r Random_Forest_Model, echo=FALSE, message=FALSE, warning=FALSE}
+# Model training
+fit_rf <- randomForest(track_popularity ~ ., data = train_data, ntree = 500, importance = TRUE)
+tree_1 <- getTree(fit_rf, k = 1, labelVar = TRUE)
+print(head(tree_1, 1))
+
+# Variable Importance Plot
+varImpPlot(fit_rf, main="Variable Importance (Random Forest)")
+```
+
+Unlike the single Decision Tree, individual trees within a Random Forest are intentionally grown deep and without aggressive pruning, maximizing variance capture at the cost of interpretability. Extracting one tree via getTree() reveals a structure with dozens of nodes, far too complex to interpret meaningfully in isolation. This is by design: the predictive power of Random Forest does not reside in any single tree, but in the collective aggregation of 500 decorrelated trees, each trained on a different bootstrap sample of the data.
+
+The Random Forest importance plot shows structural consistency. According to the mean decrease Gini coefficient, the dominant variables are loudness, energy, and instrumentality. Meanwhile, the playlist_genre parameter climbs in the precision metric, demonstrating that the stylistic context of the genre provides crucial predictive value when evaluating complex interactions.
+
+```{r Random_Forest_Model_d, echo=FALSE, message=FALSE, warning=FALSE}
+# Evaluation
+pred_rf <- predict(fit_rf, newdata = test_data)
+conf_rf <- confusionMatrix(pred_rf, test_data$track_popularity)
+print(conf_rf)
+```
+
+Assembly performance indicators:
+
+- Accuracy: 63.26% (with a highly significant p-value of 0.0024).
+- Sensitivity: 73.35%.
+- Specificity: 49.46%.
+- F1-Score: 0.6976.
+
+```{r Random_Forest_d_roc, echo=FALSE, message=FALSE, warning=FALSE}
+# ROC Curve - Random Forest
+pred_rf_prob <- predict(fit_rf, newdata = test_data, type = "prob")[,2]
+perf_rf <- performance(prediction(pred_rf_prob, test_data$track_popularity), "tpr", "fpr")
+auc_rf <- performance(prediction(pred_rf_prob, test_data$track_popularity), "auc")@y.values[[1]]
+plot(perf_rf, col="darkgreen", main=paste("ROC Curve - Random Forest | AUC =", round(auc_rf, 3)))
+abline(a=0, b=1, lty=2)
+```
+
+The Random Forest ROC curve shows a markedly superior profile compared to the single Decision Tree. The curve bows further toward the upper-left corner, reflecting a stronger ability to distinguish between popular and non-popular songs across all classification thresholds. The AUC of `r round(auc_rf, 3)` confirms this improvement, demonstrating that aggregating 500 decorrelated trees substantially increases the model's discriminative power.
+
+## XGBoost
+
+### Classification tree 
+
+We use XGBoost (Extreme Gradient Boosting), a sequential ensemble learning method based on the Boosting approach. Unlike Bagging, the model builds trees one after another (with nrounds=100), where each new tree tries to correct the mistakes made by the previous ones by minimizing a logistic loss function through gradient descent.
+
+The analytical objective is defined as binary:logistic, meaning that the model performs binary classification and outputs probabilities. Since XGBoost can only process numerical data, categorical variables must first be transformed.
+
+```{r XGBoost, echo=FALSE, message=FALSE, warning=FALSE}
+# Data Preparation for XGBoost
+X_completa <- model.matrix(track_popularity ~ . -1, data = dd)
+
+train_x <- X_completa[training, ]
+test_x  <- X_completa[-training, ]
+
+train_y <- as.numeric(dd$track_popularity[training]) - 1
+test_y  <- as.numeric(dd$track_popularity[-training]) - 1
+
+# Training
+fit_xgb <- xgboost(
+  x = train_x, 
+  y = train_y, 
+  nrounds = 100, 
+  params = list(objective = "binary:logistic"),
+  verbose = 0
+)
+
+importance_matrix <- xgb.importance(feature_names = colnames(train_x), model = fit_xgb)
+xgb.plot.importance(importance_matrix[1:10,], main="Variable Importance (XGBoost Top 10)")
+```
+
+XGBoost builds the model step by step, learning from previous mistakes at each stage. The results show that variables related to loudness and energy remain the most important factors, consistent with the previous models. However, XGBoost improves its predictions by also taking advantage of additional variables that were converted into numerical indicators from categorical information.
+
+```{r XGBoost_d, echo=FALSE, message=FALSE, warning=FALSE}
+# Evaluation
+pred_xgb_prob <- predict(fit_xgb, test_x)
+pred_xgb <- as.factor(ifelse(pred_xgb_prob > 0.5, 1, 0))
+levels(pred_xgb) <- levels(as.factor(test_y))
+conf_xgb <- confusionMatrix(pred_xgb, as.factor(test_y))
+print(conf_xgb)
+```
+
+Performance indicators of the optimized model:
+
+- Accuracy: 57.93%
+- Sensitivity: 61.48%
+- Specificity: 53.07%
+- F1-Score: 0.6281
+
+```{r XGBoost_d_roc, echo=FALSE, message=FALSE, warning=FALSE}
+# ROC Curve - XGBoost
+perf_xgb <- performance(prediction(pred_xgb_prob, test_y), "tpr", "fpr")
+auc_xgb <- performance(prediction(pred_xgb_prob, test_y), "auc")@y.values[[1]]
+plot(perf_xgb, col="orange", main=paste("ROC Curve - XGBoost | AUC =", round(auc_xgb, 3)))
+abline(a=0, b=1, lty=2)
+```
+
+The XGBoost ROC curve reflects an intermediate discriminative capacity. With an AUC of `r round(auc_xgb, 3)`, the model outperforms the single Decision Tree but does not reach the Random Forest level. This result is consistent with the accuracy and F1-Score comparisons: while Boosting effectively corrects sequential errors on the training set, the noisy nature of the popularity label limits its generalization advantage over Bagging in this specific dataset.
+
+## Final comparison
+
+To empirically test the conceptual properties, we project the data matrix onto the two-dimensional space defined by the first two Principal Components (PC1 and PC2). Then, we simulate the decision boundaries estimated by each model (background color) andimpose the actual points belonging to the test subset.
+
+```{r plots, echo=FALSE, message=FALSE, warning=FALSE,}
+nums_only <- sapply(train_data, is.numeric)
+pca_model <- prcomp(train_data[, nums_only], center = TRUE, scale. = TRUE)
+
+train_pca <- data.frame(pca_model$x[, 1:2], track_popularity = train_data$track_popularity)
+test_pca <- data.frame(predict(pca_model, newdata = test_data[, nums_only])[, 1:2], track_popularity = test_data$track_popularity)
+
+grid_pca <- expand.grid(
+  PC1 = seq(min(train_pca$PC1) - 0.5, max(train_pca$PC1) + 0.5, length.out = 100),
+  PC2 = seq(min(train_pca$PC2) - 0.5, max(train_pca$PC2) + 0.5, length.out = 100)
+)
+
+# DECISION TREE
+fit_tree_pca <- rpart(track_popularity ~ PC1 + PC2, data = train_pca, method = "class")
+grid_pca$pred_tree <- predict(fit_tree_pca, newdata = grid_pca, type = "class")
+
+# RANDOM FOREST
+fit_rf_pca <- randomForest(track_popularity ~ PC1 + PC2, data = train_pca, ntree = 100)
+grid_pca$pred_rf <- predict(fit_rf_pca, newdata = grid_pca)
+
+# XGBOOST 
+xgb_train_x <- as.matrix(train_pca[, c("PC1", "PC2")])
+xgb_train_y <- as.numeric(train_pca$track_popularity) - 1
+
+fit_xgb_pca <- xgboost(
+  x = xgb_train_x, 
+  y = xgb_train_y, 
+  nrounds = 50, 
+  params = list(objective = "binary:logistic"),
+  verbose = 0
+)
+
+xgb_grid_x <- as.matrix(grid_pca[, c("PC1", "PC2")])
+xgb_grid_pred_prob <- predict(fit_xgb_pca, xgb_grid_x)
+
+grid_pca$pred_xgb <- factor(ifelse(xgb_grid_pred_prob > 0.5, levels(train_pca$track_popularity)[2], levels(train_pca$track_popularity)[1]),
+                            levels = levels(train_pca$track_popularity))
+
+colores_fijos <- c("#E41A1C", "#377EB8")
+names(colores_fijos) <- levels(train_pca$track_popularity)
+
+crear_grafico <- function(grid_data, point_data, col_pred, titulo) {
+  ggplot() +
+    geom_tile(data = grid_data, aes_string(x = "PC1", y = "PC2", fill = col_pred), alpha = 0.4) +
+    geom_point(data = point_data, aes(x = PC1, y = PC2, color = track_popularity), size = 1.2) +
+    scale_fill_manual(values = colores_fijos) +
+    scale_color_manual(values = colores_fijos) +
+    labs(title = titulo, x = "PC1", y = "PC2", fill = "Pred. Background", color = "Real (Test)") +
+    theme_minimal() +
+    theme(legend.position = "bottom")
+}
+
+g1 <- crear_grafico(grid_pca, test_pca, "pred_tree", "Decision Tree Boundary on PCA Space")
+g2 <- crear_grafico(grid_pca, test_pca, "pred_rf", "Random Forest Boundary on PCA Space")
+g3 <- crear_grafico(grid_pca, test_pca, "pred_xgb", "XGBoost Boundary on PCA Space")
+
+print(g1)
+print(g2)
+print(g3)
+```
+
+We have compiled the obtained metrics from the three methods to structure the final comparison:
+
+```{r metric-table, echo=FALSE}
+metricas_arbol <- c(
+  paste0(round(conf_tree$overall["Accuracy"] * 100, 2), "%"),
+  round(conf_tree$byClass["F1"], 4),
+  paste0(round(conf_tree$byClass["Specificity"] * 100, 2), "%")
+)
+
+metricas_rf <- c(
+  paste0(round(conf_rf$overall["Accuracy"] * 100, 2), "%"),
+  round(conf_rf$byClass["F1"], 4),
+  paste0(round(conf_rf$byClass["Specificity"] * 100, 2), "%")
+)
+
+metricas_xgb <- c(
+  paste0(round(conf_xgb$overall["Accuracy"] * 100, 2), "%"),
+  round(conf_xgb$byClass["F1"], 4),
+  paste0(round(conf_xgb$byClass["Specificity"] * 100, 2), "%")
+)
+
+tabla_final <- data.frame(
+  Metric = c("Accuracy (Test)", "F1-Score", "Specificity", "AUC-ROC"),
+  `Single Tree` = c(metricas_arbol, round(auc_tree, 4)),
+  `Random Forest` = c(metricas_rf, round(auc_rf, 4)),
+  `XGBoost` = c(metricas_xgb, round(auc_xgb, 4)),
+  check.names = FALSE
+)
+
+knitr::kable(
+  tabla_final, 
+  align = c("l", "c", "c", "c"),
+  caption = "Analytical Model Performance Comparison Table"
+)
+```
+
+By visually analyzing the panel of plots projected onto the PC1–PC2 space, we can clearly observe the fundamental theory behind ensemble models. The Decision Tree creates very rudimentary geometric partitions, with only two rectangular blue “islands” representing popularity. This behavior highlights its rigidity and tendency toward structural instability. In contrast, Random Forest and XGBoost generate highly complex, pixelated, and striped decision boundaries. These patterns emerge from the aggregation of multiple trees cutting the feature space in different directions, producing a much richer and more adaptive decision map.
+
+The test data show a strong class overlap in the central region of the PCA latent space, indicating a noisy and difficult classification problem. In this scenario, Random Forest achieves the best overall performance with 63.26% accuracy. By averaging 500 trees built from bootstrap samples, the model efficiently reduces error variance and background noise, leading to more stable predictions for the songs in the test set.
+
+While the Decision Tree appears overly simplistic in the two-dimensional map because of aggressive pruning, XGBoost (57.93% accuracy) performs slightly worse than Random Forest. This result suggests that the Boosting algorithm, while sequentially correcting residual errors on noisy training data, tends to overfit specific patterns that do not generalize as effectively to the test set. Nevertheless, XGBoost stands out for its ability to capture the minority class, achieving the highest overall specificity (53.07%). This diagnostic balance is also reflected in the AUC-ROC metrics, where Random Forest and XGBoost demonstrate a significantly higher path efficiency over the single tree, proving that ensemble boundaries capture the underlying continuous probability spectrum far better than a single structured rule.
